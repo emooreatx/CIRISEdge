@@ -43,9 +43,9 @@ jobs:
             cp "$(cat bin.txt)" "$RUNNER_TEMP/$1"
           }
           build main 9430b3f18b044c508cedb96a96ae44c48dd00ac2
-          build c96528c7 c96528c7aa64de8687523ab2d0db131a450458d0
+          build 7f74f32f 7f74f32f7aa8b99907d0663296b24b276508c2db
           build e2beba4d e2beba4df15abf9bce7aa4d13e31b5d3642d0b29
-          sha256sum "$RUNNER_TEMP"/main "$RUNNER_TEMP"/c96528c7 "$RUNNER_TEMP"/e2beba4d
+          sha256sum "$RUNNER_TEMP"/main "$RUNNER_TEMP"/7f74f32f "$RUNNER_TEMP"/e2beba4d
       # Each round has another order, so that no commit always runs first. The
       # tests whose first answer is lost never end in time; they are left out.
       - name: three rounds
@@ -58,6 +58,6 @@ jobs:
               echo "END $n round $r"
             done
           }
-          r=1; round main c96528c7 e2beba4d
-          r=2; round c96528c7 e2beba4d main
-          r=3; round e2beba4d main c96528c7
+          r=1; round main 7f74f32f e2beba4d
+          r=2; round 7f74f32f e2beba4d main
+          r=3; round e2beba4d main 7f74f32f
