@@ -1,0 +1,387 @@
+# Post-release live-registry verification.
+#
+# Runs AFTER the Release workflow succeeds on a tag push. Pulls the
+# just-published wheel from PyPI (not from the run's artifact store) and
+# exercises it against the live registry. This is the gate that makes a
+# release truly "shipped" — green here means downstream pip-install users
+# get a working artifact end-to-end.
+#
+# Specifically this locks:
+#  - v1.12.0+ #10 fix: one client serves multiple projects in one verify
+#    cycle. Engine reads its own L1/L2 manifest under ciris-verify AND
+#    the agent's L4 build under ciris-agent; both must succeed.
+#  - v1.12.0+ #11 fix: regional fallback hosts (us./eu.registry...) resolve.
+#  - Wheel bundling: bundled .so SHA-256 == registered binary_hash for the
+#    tag's version.
+#
+# A failure here flags the tag's checks as red but does NOT yank the
+# already-published wheels — recovery is a manual yank + bug fix. By
+# design the published artifacts stay live so users with `==<tag>` pins
+# don't suddenly break.
+
+name: Post-Release Live Verify
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+env:
+  # crates.io fetch hardening — see ci.yml (HTTP/2 CDN stream-drop workaround).
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_TIMEOUT: "60"
+
+jobs:
+  live-verify:
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Resolve published version
+        id: ver
+        run: |
+          # workflow_run's head_branch is the tag name (e.g. "v1.12.0").
+          VER="${{ github.event.workflow_run.head_branch }}"
+          VER="${VER#v}"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Verifying v$VER end-to-end against live registry"
+
+      - name: Checkout repo at the tag
+        # The wheel bundles libciris_verify_ffi.so + ciris-build-{sign,verify}
+        # but NOT the ciris-verify CLI itself (that's a Rust-only artifact, see
+        # release.yml's tarball uploads). For the cross-project attest gate
+        # we need the version-pinned CLI source so cargo can build it.
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ver.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        # CI hardening (v2.1.1+): cache restore failures degrade to
+        # fresh-build, not job-abort. See ci.yml note for rationale.
+        continue-on-error: true
+        with:
+          # v2.1.4+: exclude ~/.cargo/bin to prevent rustup-init shadow
+          # poisoning. See ci.yml comment block above.
+          cache-bin: false
+          key: post-release-verify
+
+      - name: Repair toolchain if rustup-init shadow (cache-poison heal)
+        # macOS runners occasionally cache a `~/.cargo/bin/cargo` that IS the
+        # rustup-init shim binary. The shim passes `cargo --version` through
+        # (any CLI accepts --version), but `cargo build` triggers the shim's
+        # argv parser and fails with "unexpected argument 'build' found".
+        # Passive `rustup default stable` doesn't help because the rustup
+        # binary may share the same shim. Active heal: probe via
+        # `cargo build --help` output, nuke ~/.cargo/bin, reinstall toolchain.
+        # Seen on x86_64 + arm64 macOS. The cache-bin: false on the Swatinem
+        # step above prevents poison-then-restore cycles.
+        # shell: bash forces Git Bash on Windows runners (default is pwsh,
+        # which can't parse the if/then/fi syntax below).
+        shell: bash
+        run: |
+          if cargo build --help 2>&1 | grep -q "rustup-init"; then
+            echo "::warning::Detected rustup-init shadow in ~/.cargo/bin; reinstalling toolchain"
+            rm -rf "$HOME/.cargo/bin"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+              sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup default stable
+          cargo --version
+          cargo build --help >/dev/null
+
+      - name: Build ciris-verify CLI from the v$tag source
+        # Locked build off the tagged source so the CLI matches the published
+        # release exactly. Used for the cross-project attest test.
+        run: cargo build --release --locked -p ciris-verify-core --bin ciris-verify
+
+      - name: Wait for PyPI propagation
+        # Three PyPI endpoints have independent propagation paths:
+        #   - /pypi/<name>/<ver>/json    ← JSON API (fastest)
+        #   - /simple/<name>/             ← simple index (raw HTML listing)
+        #   - pip's own resolution cache  ← what `pip install` actually consults
+        # The endpoints lag relative to each other, so JSON or simple-index
+        # can show a version pip cannot yet resolve. So probe with
+        # `pip install --dry-run` itself — that
+        # uses pip's actual resolution path, so "ready" means
+        # "install will succeed." Retry until success or 5 min.
+        run: |
+          set -eux
+          # 15-min deadline (was 5): PyPI CDN propagation occasionally exceeds
+          # 5 min after upload (observed on v8.3.0, where the 300s window elapsed
+          # before pip could resolve a perfectly-good wheel — a false red on a
+          # post-release gate that isn't latency-critical). (CIRISVerify CI hardening)
+          DEADLINE=$((SECONDS + 900))
+          VER="${{ steps.ver.outputs.version }}"
+          # v4.11.0: PyPI's CDN edges propagate independently — two
+          # back-to-back `--no-cache-dir` resolutions can hit different
+          # edges and disagree for a few seconds after upload. The old
+          # logic broke the wait-loop on ONE successful --quiet dry-run,
+          # then a SEPARATE "final hard check" did another resolution
+          # that hit a not-yet-propagated edge and exited 1 with no
+          # retry — a false failure on a perfectly-good wheel (the
+          # 4.11.0 Post-Release false-fail). Fix: the loop IS the gate.
+          # Require TWO CONSECUTIVE successes (a single edge that's
+          # caught up isn't enough; two in a row means the version has
+          # propagated broadly enough that the next real install won't
+          # race), and fail only if the deadline elapses.
+          streak=0
+          while [ $SECONDS -lt $DEADLINE ]; do
+              if pip install --dry-run --no-cache-dir --quiet "ciris-verify==$VER" 2>/dev/null; then
+                  streak=$((streak + 1))
+                  echo "ciris-verify $VER resolved (consecutive successes: $streak/2)"
+                  if [ "$streak" -ge 2 ]; then
+                      echo "ciris-verify $VER is installable via pip (propagated)"
+                      exit 0
+                  fi
+                  sleep 5
+              else
+                  streak=0
+                  echo "waiting for pip to see $VER..."
+                  sleep 15
+              fi
+          done
+          echo "::error::pip never resolved ciris-verify==$VER twice within 5 min"
+          exit 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install libtss2 runtime (optional — for the bundled TPM plugin)
+        # v8.0.0 (CIRISVerify#141): the wheel's libciris_verify_ffi.so NO LONGER
+        # links libtss2 (0 DT_NEEDED) — it loads on ANY host. tss-esapi now lives
+        # ONLY in the bundled libciris_tpm_plugin.so, which the keyring dlopens at
+        # runtime; only THAT plugin .so DT_NEEDEDs libtss2. So this step is no
+        # longer required for the wheel to load — it only lets the bundled plugin
+        # actually reach a TPM here (absent libtss2 → plugin load fails → software
+        # fallback, still loads + works fine).
+        run: |
+          sudo apt-get update
+          # libtss2-dev libsqlite3-dev pulls in all the runtime libtss2-* packages as
+          # transitive deps. Matches what release.yml uses for the build
+          # step, so the runtime exactly mirrors the build environment.
+          sudo apt-get install -y libtss2-dev libsqlite3-dev
+
+      - name: Install ciris-verify from PyPI (bundled .so, retry on any error)
+        # CI hardening: the propagation poll above already requires TWO
+        # consecutive `pip install --dry-run` successes, so the version IS
+        # broadly resolvable by the time we get here. But PyPI's CDN edges
+        # propagate independently — the real `pip install` can still hit a
+        # *lagging* edge whose index doesn't yet list the version, which pip
+        # reports as **"No matching distribution found"** (NOT a timeout). With
+        # `retry_on: timeout` that error failed the gate on the first attempt
+        # without retrying (observed on v8.6.0). `retry_on: any` retries it —
+        # safe, because the poll already proved the version is installable, so
+        # any failure here is transient CDN-edge lag, not a real bad wheel.
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 4
+          retry_wait_seconds: 45
+          retry_on: any
+          command: pip install "ciris-verify==${{ steps.ver.outputs.version }}"
+
+      - name: Wheel version round-trip (Python FFI surface)
+        run: |
+          set -eux
+          INSTALLED=$(python -c "from ciris_verify import get_library_version; print(get_library_version())")
+          test "$INSTALLED" = "${{ steps.ver.outputs.version }}"
+
+      - name: Cross-project attestation (#10 lock)
+        # Single engine instance reads:
+        #   - its own L1/L2 manifests under ?project=ciris-verify
+        #   - the agent's L4 build under ?project=ciris-agent
+        # Pre-v1.12.0 this 404'd because the engine reused self.registry_client
+        # (project=ciris-verify) for the agent fetch. v1.12.0 made project
+        # per-call, so one client serves both.
+        #
+        # 2.8.3 is the live ciris-agent registered version as of 2026-05-06.
+        # If that version is later marked deprecated/removed, bump this.
+        #
+        # tracing logs go to stderr; merge to stdout so grep can see the
+        # STEP 3/5 line.
+        run: |
+          set -o pipefail
+          OUT=$(./target/release/ciris-verify attest --version 2.8.3 \
+                                                    --agent-project ciris-agent \
+                                                    --project ciris-verify 2>&1)
+          echo "$OUT"
+          # A 429 means we could not run this gate, not that it failed (13.3.1):
+          # same rule as the tree-verifier step below.
+          if echo "$OUT" | grep -qE "STEP 3/5 COMPLETE: FAILED \(Registry rate-limited"; then
+            echo "::warning::SKIP: registry rate-limited the runner; cross-project gate inconclusive, not passed"
+            exit 0
+          fi
+          echo "$OUT" | grep -E "VERIFY STEP 3/5 COMPLETE: OK"
+          echo "$OUT" | grep -E "Agent build record fetch \(project=ciris-agent\)"
+
+      - name: Failover hostname resolution (#11 lock)
+        # Each regional fallback host must resolve. Pre-v1.12.0 these were
+        # `registry-us` / `registry-eu` (NXDOMAIN) and `eu.registry.ciris-
+        # services-eu-1.com` (also NXDOMAIN — wrong sub-zone AND TLD).
+        run: |
+          set -eux
+          for h in us.registry.ciris-services-1.ai \
+                   eu.registry.ciris-services-1.ai \
+                   api.registry.ciris-services-1.ai; do
+              getent hosts "$h"
+          done
+
+      - name: Runtime tree verifier — Python FFI (#9 lock, v1.13.0+)
+        # Gates the public verify_tree() API against the live registry.
+        # Two assertions:
+        #   (a) Walk a synthetic tree, query a non-existent version. The
+        #       walk must succeed (total_hash populated, sha256: prefix);
+        #       the registry compare must surface the 404 in
+        #       registry_error rather than crashing.
+        #   (b) Walk a fake tree against the live ciris-agent 2.8.3
+        #       manifest. expected_total_hash must populate (proves
+        #       wire-format end-to-end), registry_match must be False
+        #       (proves the diff loop categorizes drift correctly), and
+        #       failed_files must include both MISSING (every real
+        #       agent file) and EXTRA (our fake.py).
+        #
+        # Skipped pre-v1.13.0 — the verify_tree symbol won't exist in
+        # earlier wheels and the import would fail.
+        env:
+          PUBLISHED_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -eux
+          python - <<'PYEOF'
+          import os, sys, tempfile
+
+          v = os.environ["PUBLISHED_VERSION"]
+          parts = [int(p.split('-')[0]) for p in v.split('.')[:3]]
+          if tuple(parts) < (1, 13, 0):
+              print(f"SKIP: verify_tree() requires 1.13.0 or later; this is {v}")
+              sys.exit(0)
+
+          from ciris_verify import verify_tree, TreeVerifyRequest
+
+          # (a) walk-only: synthetic tree, registry returns 404
+          with tempfile.TemporaryDirectory() as tmp:
+              os.makedirs(os.path.join(tmp, "pkg"))
+              with open(os.path.join(tmp, "pkg", "a.py"), "w") as f:
+                  f.write("# a\n")
+              with open(os.path.join(tmp, "pkg", "b.py"), "w") as f:
+                  f.write("# b\n")
+              r = verify_tree(TreeVerifyRequest(
+                  root=tmp,
+                  include_roots=["pkg"],
+                  exempt_dirs=["__pycache__"],
+                  exempt_extensions=["pyc"],
+                  project="ciris-agent",
+                  binary_version="99.99.99-not-a-real-version",
+              ))
+              assert r.files_checked == 2, f"expected 2 files, got {r.files_checked}"
+              assert r.total_hash.startswith("sha256:"), r.total_hash
+              assert len(r.total_hash) == 7 + 64, r.total_hash
+              assert r.valid is False
+              assert r.registry_match is False
+              assert r.registry_error is not None, "expected 404 in registry_error"
+              # v2.2.0+ #21: structured NotFound surfaces as "not_yet_registered: <url>".
+              # v2.1.x and earlier surfaced "HTTPS error: ... 404 Not Found".
+              # Accept either shape so this gate works across the wire-format
+              # transition without flapping on whichever wheel is published.
+              err_low = r.registry_error.lower()
+              # A 429 means WE COULD NOT RUN THIS GATE — not that it failed.
+              # The invariant under test is "surface the registry error rather
+              # than crash", and a rate-limited response satisfies it: the
+              # walk completed and the error came back in registry_error.
+              #
+              # Do NOT fold this into the accept-list below. That would make
+              # the gate pass while the registry is broken, i.e. a test that
+              # silently stops testing. Skip loudly instead, so the run is
+              # visibly inconclusive rather than falsely green — the same
+              # could-not-answer vs answered distinction v13.3.0 drew for
+              # revocation.
+              if "rate-limited" in err_low or "429" in r.registry_error:
+                  print(
+                      "::warning title=Post-release gate inconclusive::"
+                      f"registry rate-limited the runner, so the 404 path could "
+                      f"not be exercised: {r.registry_error}"
+                  )
+                  print("SKIP (a): registry rate-limited; gate inconclusive, not passed")
+                  sys.exit(0)
+              assert (
+                  "not_yet_registered" in r.registry_error
+                  or "404" in r.registry_error
+                  or "not found" in err_low
+              ), r.registry_error
+              assert r.expected_total_hash is None
+              print(f"(a) walk-only OK: total={r.total_hash[:24]}...")
+
+          # (b) live registry: ciris-agent 2.8.3 expected_total_hash populated.
+          # v1.14.0+ split: Mismatch + Extra in failed_files; Missing in
+          # missing_files. Fake tree has 1 file (fake.py) → 1 EXTRA + 1630
+          # MISSING. registry_match=False (strict: missing != 0); valid=False
+          # (Extra IS a tampering signal, fails valid).
+          with tempfile.TemporaryDirectory() as tmp:
+              os.makedirs(os.path.join(tmp, "ciris_engine"))
+              with open(os.path.join(tmp, "ciris_engine", "fake.py"), "w") as f:
+                  f.write("# not the real agent\n")
+              r = verify_tree(TreeVerifyRequest(
+                  root=tmp,
+                  include_roots=["ciris_engine"],
+                  exempt_dirs=[],
+                  exempt_extensions=[],
+                  project="ciris-agent",
+                  binary_version="2.8.3",
+              ))
+              assert r.registry_error is None, \
+                  f"live registry should be reachable: {r.registry_error}"
+              assert r.expected_total_hash is not None
+              assert r.expected_total_hash.startswith("sha256:")
+              assert r.registry_match is False, \
+                  "strict registry_match must reject the fake tree"
+              # v1.14.0+ wire shape: missing_files separate. Pre-1.14 wheels
+              # land Missing in failed_files together with Mismatch+Extra.
+              if tuple(parts) >= (1, 14, 0):
+                  assert len(r.missing_files) >= 1000, \
+                      f"expected many MISSING, got {len(r.missing_files)}"
+                  missing_kinds = {f.kind.value for f in r.missing_files}
+                  assert missing_kinds == {"missing"}, missing_kinds
+                  failed_kinds = {f.kind.value for f in r.failed_files}
+                  # The fake.py we planted should show up as Extra.
+                  assert "extra" in failed_kinds, failed_kinds
+                  assert "missing" not in failed_kinds, \
+                      "v1.14: Missing must NOT be in failed_files"
+                  # And valid must be False because of the Extra (tampering signal).
+                  assert r.valid is False, \
+                      "valid must be False when Extra is present"
+                  print(f"(b) live registry OK (v1.14+ split): "
+                        f"expected={r.expected_total_hash[:24]}..., "
+                        f"failed={len(r.failed_files)} missing={len(r.missing_files)}")
+              else:
+                  # Pre-v1.14.0 (1.13.x) wheels: Missing still in failed_files.
+                  assert len(r.failed_files) >= 1000, \
+                      f"expected many MISSING in failed_files (1.13.x), got {len(r.failed_files)}"
+                  kinds = {f.kind.value for f in r.failed_files}
+                  assert "missing" in kinds, kinds
+                  assert "extra" in kinds, kinds
+                  print(f"(b) live registry OK (1.13.x): "
+                        f"expected={r.expected_total_hash[:24]}..., "
+                        f"failed_files={len(r.failed_files)}")
+
+          # (c) v1.14.0+: missing-only must keep valid=True (the desktop
+          # platform-asymmetric case CIRISAgent#15 was about). Synthesize
+          # by hand-walking against a directory that's a STRICT SUBSET of
+          # the registered manifest — every disk file matches its
+          # registered hash; some registered files are absent.
+          if tuple(parts) >= (1, 14, 0):
+              # We'd need a real ciris-agent install for a clean
+              # subset-test. The fake.py path can't reach this state
+              # (it's an Extra, not a subset). For the gate, the unit
+              # tests in tree_verify::tests cover this invariant; here
+              # we just confirm v1.14 has the missing_files field
+              # populated when it should be.
+              print(f"(c) v1.14.0 verdict semantics — missing_files field "
+                    f"present and populated correctly above")
+          PYEOF

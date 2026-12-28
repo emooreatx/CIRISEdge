@@ -1,0 +1,1438 @@
+//! Generic secure blob storage abstraction.
+//!
+//! Platform-specific implementations:
+//! - `PluginTpmSecureBlobStorage` - TPM 2.0 via the runtime-loaded TPM plugin
+//!   (`tpm-plugin` feature)
+//! - `AndroidKeystoreSecureBlobStorage` - Android Keystore (requires `android` feature)
+//! - `SecureEnclaveSecureBlobStorage` - iOS/macOS Secure Enclave
+//! - `SoftwareSecureBlobStorage` - software fallback
+//!
+//! This module provides a platform-agnostic interface for storing arbitrary
+//! secret material (keys, seeds, etc.) with hardware-backed protection where
+//! available.
+//!
+//! # Architecture
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                    SecureBlobStorage Trait                       │
+//! │  store(key_id, data) -> Result<()>                              │
+//! │  load(key_id) -> Result<Vec<u8>>                                │
+//! │  exists(key_id) -> bool                                         │
+//! │  delete(key_id) -> Result<()>                                   │
+//! └─────────────────────────────────────────────────────────────────┘
+//!                              │
+//!          ┌──────────────────┼──────────────────┐
+//!          ▼                  ▼                  ▼
+//!    ┌──────────┐      ┌──────────┐      ┌──────────┐
+//!    │   TPM    │      │ Android  │      │   iOS    │
+//!    │ Storage  │      │ Keystore │      │   SE     │
+//!    └──────────┘      └──────────┘      └──────────┘
+//! ```
+//!
+//! # Key IDs
+//!
+//! Key IDs are namespaced strings that identify stored secrets:
+//! - `identity.ed25519` - Ed25519 signing key seed
+//! - `identity.wallet_seed` - secp256k1 wallet derivation seed
+//! - `identity.pqc_seed` - Post-quantum key seed (future)
+//!
+//! # Example
+//!
+//! ```rust,ignore
+//! use ciris_keyring::storage::{SecureBlobStorage, create_platform_storage};
+//!
+//! let storage = create_platform_storage("my-agent", "/path/to/keys")?;
+//!
+//! // Store a secret
+//! storage.store("identity.wallet_seed", &seed_bytes)?;
+//!
+//! // Load it back
+//! let loaded = storage.load("identity.wallet_seed")?;
+//!
+//! // Check existence
+//! if storage.exists("identity.wallet_seed") {
+//!     storage.delete("identity.wallet_seed")?;
+//! }
+//! ```
+
+// Platform-specific implementations.
+//
+// NB (v8.0.0, CIRISVerify#141): the link-time `TpmSecureBlobStorage` (tss-esapi)
+// was DELETED. TPM-sealed blob storage is now provided solely by the runtime
+// `dlopen` plugin (`PluginTpmSecureBlobStorage` below).
+
+/// Runtime-`dlopen` TPM storage (CIRISVerify#130) — TPM custody on every target
+/// (incl. the wheel cdylib + musl), via the plugin instead of link-bound
+/// tss-esapi.
+#[cfg(feature = "tpm-plugin")]
+pub mod tpm_plugin_storage;
+
+/// The durable store of FSD-009 §5.2, shared by the file-backed tiers.
+#[cfg(feature = "fs")]
+pub(crate) mod durable;
+
+#[cfg(feature = "tpm-plugin")]
+pub use tpm_plugin_storage::PluginTpmSecureBlobStorage;
+
+#[cfg(all(feature = "fs", target_os = "android"))]
+pub mod android;
+
+#[cfg(all(feature = "fs", target_os = "android"))]
+pub use android::AndroidKeystoreSecureBlobStorage;
+
+#[cfg(all(feature = "fs", any(target_os = "ios", target_os = "macos")))]
+pub mod ios;
+
+#[cfg(all(feature = "fs", any(target_os = "ios", target_os = "macos")))]
+pub use ios::SecureEnclaveSecureBlobStorage;
+
+use crate::error::KeyringError;
+#[cfg(feature = "fs")]
+use std::path::PathBuf;
+
+/// Trait for platform-agnostic secure blob storage.
+///
+/// Implementations provide hardware-backed protection where available
+/// (TPM, Secure Enclave, Android Keystore) with software fallback.
+pub trait SecureBlobStorage: Send + Sync {
+    /// Store a secret blob with the given key ID.
+    ///
+    /// Overwrites any existing data for this key ID.
+    ///
+    /// # Arguments
+    /// * `key_id` - Unique identifier for this secret (e.g., "identity.wallet_seed")
+    /// * `data` - Raw secret bytes to store
+    ///
+    /// # Errors
+    /// Returns error if storage fails (hardware unavailable, I/O error, etc.)
+    fn store(&self, key_id: &str, data: &[u8]) -> Result<(), KeyringError>;
+
+    /// Load a secret blob by key ID.
+    ///
+    /// # Arguments
+    /// * `key_id` - Unique identifier for the secret
+    ///
+    /// # Returns
+    /// The raw secret bytes, or error if not found or decryption fails.
+    ///
+    /// # Errors
+    /// An absent key MUST be [`KeyringError::KeyNotFound`] - not
+    /// `StorageFailed`, whatever the underlying I/O said. The sealed signers'
+    /// `open_or_create` mints only on `KeyNotFound`, so a backend that reports
+    /// absence any other way can open keys but never create one: a fresh
+    /// install cannot mint its first key (CIRISVerify#288). `StorageFailed` is
+    /// for a key that exists and could not be read.
+    fn load(&self, key_id: &str) -> Result<Vec<u8>, KeyringError>;
+
+    /// Check if a secret exists for the given key ID.
+    fn exists(&self, key_id: &str) -> bool;
+
+    /// Delete a secret by key ID.
+    ///
+    /// # Errors
+    /// Returns error if deletion fails. Returns Ok(()) if key doesn't exist.
+    fn delete(&self, key_id: &str) -> Result<(), KeyringError>;
+
+    /// List all stored key IDs.
+    fn list_keys(&self) -> Result<Vec<String>, KeyringError>;
+
+    /// Returns true if this storage is hardware-backed.
+    fn is_hardware_backed(&self) -> bool;
+
+    /// Get diagnostics information about this storage.
+    fn diagnostics(&self) -> String;
+
+    /// Store a secret blob **durably** (FSD-009 §5.2), sealed as [`Self::store`]
+    /// seals it. Returns only when the new blob is on stable storage: a new
+    /// file is written beside the old one and flushed, renamed over it, and
+    /// the directory flushed. After a stop the blob is the old one whole or
+    /// the new one whole.
+    ///
+    /// [`Self::store`] is unchanged and makes no such promise.
+    ///
+    /// # Errors
+    /// [`KeyringError::NotSupported`] from a storage with no durable store
+    /// (the default); [`KeyringError::StorageFailed`] when a step of the write
+    /// failed, after which the blob is the old one, or the new one when only
+    /// the directory's flush failed.
+    fn store_durable(&self, key_id: &str, data: &[u8]) -> Result<(), KeyringError> {
+        let _ = (key_id, data);
+        Err(KeyringError::NotSupported {
+            operation: "durable store (FSD-009 §5.2)".to_string(),
+        })
+    }
+
+    /// Whether [`Self::store_durable`] keeps its promise where this storage
+    /// writes: a probe runs the same steps on a file of its own. A storage
+    /// that does not keep it must not be used where FSD-009 §5.2 is asked for.
+    ///
+    /// The probe finds flushes that the system refuses. It does not find a
+    /// medium that accepts a flush without making the bytes stable.
+    ///
+    /// # Errors
+    /// [`KeyringError::NotSupported`] when it does not keep the promise, and
+    /// from a storage with no durable store (the default).
+    fn check_durable(&self) -> Result<(), KeyringError> {
+        Err(KeyringError::NotSupported {
+            operation: "durable store (FSD-009 §5.2)".to_string(),
+        })
+    }
+}
+
+/// The error of a durable write of `key_id`.
+#[cfg(feature = "fs")]
+pub(crate) fn durable_write_failed(key_id: &str, e: &std::io::Error) -> KeyringError {
+    KeyringError::StorageFailed {
+        reason: format!("durable write of {key_id}: {e}"),
+    }
+}
+
+/// The error of a durable probe that failed in `dir`.
+#[cfg(feature = "fs")]
+pub(crate) fn not_durable(dir: &std::path::Path, e: &std::io::Error) -> KeyringError {
+    KeyringError::NotSupported {
+        operation: format!("durable store (FSD-009 §5.2) in {}: {e}", dir.display()),
+    }
+}
+
+/// Storage backend type, determined at runtime based on platform capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageBackend {
+    /// TPM 2.0 (Linux/Windows)
+    Tpm,
+    /// Android Keystore / StrongBox
+    AndroidKeystore,
+    /// iOS/macOS Secure Enclave
+    SecureEnclave,
+    /// Software-only (encrypted with derived key)
+    Software,
+}
+
+impl std::fmt::Display for StorageBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageBackend::Tpm => write!(f, "TPM 2.0"),
+            StorageBackend::AndroidKeystore => write!(f, "Android Keystore"),
+            StorageBackend::SecureEnclave => write!(f, "Secure Enclave"),
+            StorageBackend::Software => write!(f, "Software"),
+        }
+    }
+}
+
+// =============================================================================
+// Software Storage Implementation
+// =============================================================================
+
+/// Software-only secure storage using AES-256-GCM.
+///
+/// Keys are encrypted with a password-derived key (Argon2id) and stored
+/// in individual files. This is the fallback when hardware is unavailable.
+#[cfg(feature = "fs")]
+pub struct SoftwareSecureBlobStorage {
+    /// Base directory for storing encrypted blobs
+    storage_dir: PathBuf,
+    /// Alias prefix for file naming
+    alias: String,
+    /// Cached encryption key (derived from password or generated)
+    encryption_key: std::sync::RwLock<Option<[u8; 32]>>,
+}
+
+#[cfg(feature = "fs")]
+impl SoftwareSecureBlobStorage {
+    /// Create new software storage.
+    ///
+    /// # Arguments
+    /// * `alias` - Prefix for stored files
+    /// * `storage_dir` - Directory to store encrypted blobs
+    pub fn new(
+        alias: impl Into<String>,
+        storage_dir: impl Into<PathBuf>,
+    ) -> Result<Self, KeyringError> {
+        let alias = alias.into();
+        let storage_dir = storage_dir.into();
+
+        // Ensure storage directory exists
+        std::fs::create_dir_all(&storage_dir).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to create storage directory: {}", e),
+        })?;
+
+        tracing::info!(
+            alias = %alias,
+            storage_dir = ?storage_dir,
+            "SoftwareSecureBlobStorage initialized"
+        );
+
+        Ok(Self {
+            storage_dir,
+            alias,
+            encryption_key: std::sync::RwLock::new(None),
+        })
+    }
+
+    /// Initialize with a master key (32 bytes).
+    ///
+    /// All blobs will be encrypted with keys derived from this master key.
+    pub fn init_with_master_key(&self, master_key: &[u8; 32]) -> Result<(), KeyringError> {
+        let mut key = self
+            .encryption_key
+            .write()
+            .map_err(|_| KeyringError::StorageFailed {
+                reason: "Failed to acquire encryption key lock".into(),
+            })?;
+        *key = Some(*master_key);
+        Ok(())
+    }
+
+    /// Generate and store a random master key.
+    ///
+    /// The master key is stored in a special file and used to derive
+    /// per-blob encryption keys.
+    pub fn init_with_random_key(&self) -> Result<(), KeyringError> {
+        let mut master_key = [0u8; 32];
+        crate::mint_key_material(&mut master_key, "a software blob master key")?;
+
+        // Store the master key (this is the weak point for software-only mode)
+        let master_key_path = self.storage_dir.join(format!("{}.master.key", self.alias));
+        std::fs::write(&master_key_path, master_key).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to write master key: {}", e),
+        })?;
+
+        // Set restrictive permissions on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(&master_key_path, perms);
+        }
+
+        self.init_with_master_key(&master_key)?;
+
+        // Zero the local copy
+        master_key.iter_mut().for_each(|b| *b = 0);
+
+        tracing::info!("Generated and stored random master key");
+        Ok(())
+    }
+
+    /// Load master key from storage if it exists.
+    pub fn try_load_master_key(&self) -> Result<bool, KeyringError> {
+        let master_key_path = self.storage_dir.join(format!("{}.master.key", self.alias));
+
+        if !master_key_path.exists() {
+            return Ok(false);
+        }
+
+        let mut master_key_bytes =
+            std::fs::read(&master_key_path).map_err(|e| KeyringError::StorageFailed {
+                reason: format!("Failed to read master key: {}", e),
+            })?;
+
+        if master_key_bytes.len() != 32 {
+            return Err(KeyringError::StorageFailed {
+                reason: format!("Invalid master key length: {}", master_key_bytes.len()),
+            });
+        }
+
+        let mut master_key = [0u8; 32];
+        master_key.copy_from_slice(&master_key_bytes);
+
+        // Zero the read bytes
+        master_key_bytes.iter_mut().for_each(|b| *b = 0);
+
+        self.init_with_master_key(&master_key)?;
+
+        // Zero local copy
+        master_key.iter_mut().for_each(|b| *b = 0);
+
+        tracing::debug!("Loaded existing master key");
+        Ok(true)
+    }
+
+    /// Get or initialize the master key.
+    fn ensure_master_key(&self) -> Result<[u8; 32], KeyringError> {
+        // Check if already initialized
+        {
+            let key = self
+                .encryption_key
+                .read()
+                .map_err(|_| KeyringError::StorageFailed {
+                    reason: "Failed to acquire encryption key lock".into(),
+                })?;
+            if let Some(k) = *key {
+                return Ok(k);
+            }
+        }
+
+        // Try to load existing key
+        if self.try_load_master_key()? {
+            let key = self
+                .encryption_key
+                .read()
+                .map_err(|_| KeyringError::StorageFailed {
+                    reason: "Failed to acquire encryption key lock".into(),
+                })?;
+            return key.ok_or_else(|| KeyringError::StorageFailed {
+                reason: "Master key not initialized after load".into(),
+            });
+        }
+
+        // Generate new key
+        self.init_with_random_key()?;
+
+        let key = self
+            .encryption_key
+            .read()
+            .map_err(|_| KeyringError::StorageFailed {
+                reason: "Failed to acquire encryption key lock".into(),
+            })?;
+        key.ok_or_else(|| KeyringError::StorageFailed {
+            reason: "Master key not initialized after generation".into(),
+        })
+    }
+
+    /// Derive a per-blob encryption key from the master key and key_id.
+    fn derive_blob_key(&self, master_key: &[u8; 32], key_id: &str) -> [u8; 32] {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+
+        let hkdf = Hkdf::<Sha256>::new(Some(b"CIRIS-blob-storage-v1"), master_key);
+        let mut derived = [0u8; 32];
+        hkdf.expand(key_id.as_bytes(), &mut derived)
+            .expect("HKDF expansion should not fail for 32 bytes");
+        derived
+    }
+
+    /// Get the file path for a key ID.
+    fn blob_path(&self, key_id: &str) -> PathBuf {
+        // Sanitize key_id for filesystem
+        let safe_id = key_id.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        self.storage_dir
+            .join(format!("{}.{}.blob", self.alias, safe_id))
+    }
+
+    /// Encrypt data with AES-256-GCM.
+    #[allow(deprecated)] // from_slice deprecation warning from aes-gcm
+    fn encrypt(&self, key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, KeyringError> {
+        use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+        use rand_core::{OsRng, RngCore};
+
+        let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to create cipher: {}", e),
+        })?;
+
+        // Generate random nonce
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        // Encrypt
+        let ciphertext =
+            cipher
+                .encrypt(nonce, plaintext)
+                .map_err(|e| KeyringError::StorageFailed {
+                    reason: format!("Encryption failed: {}", e),
+                })?;
+
+        // Format: nonce (12) || ciphertext (includes tag)
+        let mut result = Vec::with_capacity(12 + ciphertext.len());
+        result.extend_from_slice(&nonce_bytes);
+        result.extend_from_slice(&ciphertext);
+
+        Ok(result)
+    }
+
+    /// Decrypt data with AES-256-GCM.
+    /// Decrypt data with AES-256-GCM.
+    #[allow(deprecated)] // from_slice deprecation warning from aes-gcm
+    fn decrypt(&self, key: &[u8; 32], encrypted: &[u8]) -> Result<Vec<u8>, KeyringError> {
+        use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+
+        if encrypted.len() < 12 {
+            return Err(KeyringError::StorageFailed {
+                reason: "Encrypted data too short".into(),
+            });
+        }
+
+        let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to create cipher: {}", e),
+        })?;
+
+        let nonce = Nonce::from_slice(&encrypted[..12]);
+        let ciphertext = &encrypted[12..];
+
+        cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|e| KeyringError::StorageFailed {
+                reason: format!("Decryption failed: {}", e),
+            })
+    }
+}
+
+#[cfg(feature = "fs")]
+impl SecureBlobStorage for SoftwareSecureBlobStorage {
+    fn store(&self, key_id: &str, data: &[u8]) -> Result<(), KeyringError> {
+        let master_key = self.ensure_master_key()?;
+        let blob_key = self.derive_blob_key(&master_key, key_id);
+        let encrypted = self.encrypt(&blob_key, data)?;
+
+        let path = self.blob_path(key_id);
+
+        // Write atomically
+        let temp_path = path.with_extension("blob.tmp");
+        std::fs::write(&temp_path, &encrypted).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to write blob: {}", e),
+        })?;
+        std::fs::rename(&temp_path, &path).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to rename blob: {}", e),
+        })?;
+
+        // Set restrictive permissions on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
+
+        tracing::debug!(key_id = %key_id, path = ?path, "Stored encrypted blob");
+        Ok(())
+    }
+
+    fn load(&self, key_id: &str) -> Result<Vec<u8>, KeyringError> {
+        let path = self.blob_path(key_id);
+
+        if !path.exists() {
+            return Err(KeyringError::KeyNotFound {
+                alias: key_id.to_string(),
+            });
+        }
+
+        let encrypted = std::fs::read(&path).map_err(|e| KeyringError::StorageFailed {
+            reason: format!("Failed to read blob: {}", e),
+        })?;
+
+        let master_key = self.ensure_master_key()?;
+        let blob_key = self.derive_blob_key(&master_key, key_id);
+        let decrypted = self.decrypt(&blob_key, &encrypted)?;
+
+        tracing::debug!(key_id = %key_id, "Loaded encrypted blob");
+        Ok(decrypted)
+    }
+
+    fn exists(&self, key_id: &str) -> bool {
+        self.blob_path(key_id).exists()
+    }
+
+    fn delete(&self, key_id: &str) -> Result<(), KeyringError> {
+        let path = self.blob_path(key_id);
+
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| KeyringError::StorageFailed {
+                reason: format!("Failed to delete blob: {}", e),
+            })?;
+            tracing::info!(key_id = %key_id, "Deleted blob");
+        }
+
+        Ok(())
+    }
+
+    fn list_keys(&self) -> Result<Vec<String>, KeyringError> {
+        let prefix = format!("{}.", self.alias);
+        let suffix = ".blob";
+
+        let mut keys = Vec::new();
+
+        let entries =
+            std::fs::read_dir(&self.storage_dir).map_err(|e| KeyringError::StorageFailed {
+                reason: format!("Failed to read storage directory: {}", e),
+            })?;
+
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) && name.ends_with(suffix) {
+                    // Extract key_id from filename
+                    let key_id = &name[prefix.len()..name.len() - suffix.len()];
+                    keys.push(key_id.to_string());
+                }
+            }
+        }
+
+        Ok(keys)
+    }
+
+    fn is_hardware_backed(&self) -> bool {
+        false
+    }
+
+    /// The software tier's sealing, written durably. The master key file is
+    /// flushed first: a durable blob is unreadable without it.
+    fn store_durable(&self, key_id: &str, data: &[u8]) -> Result<(), KeyringError> {
+        let master_key = self.ensure_master_key()?;
+        let master_key_path = self.storage_dir.join(format!("{}.master.key", self.alias));
+        durable::flush_existing(&master_key_path)
+            .map_err(|e| durable_write_failed("the master key", &e))?;
+        let blob_key = self.derive_blob_key(&master_key, key_id);
+        let encrypted = self.encrypt(&blob_key, data)?;
+        durable::write(&self.blob_path(key_id), &encrypted)
+            .map_err(|e| durable_write_failed(key_id, &e))?;
+        tracing::debug!(key_id = %key_id, "Stored encrypted blob durably");
+        Ok(())
+    }
+
+    fn check_durable(&self) -> Result<(), KeyringError> {
+        durable::probe(&self.storage_dir).map_err(|e| not_durable(&self.storage_dir, &e))
+    }
+
+    fn diagnostics(&self) -> String {
+        let keys = self.list_keys().unwrap_or_default();
+        format!(
+            "SoftwareSecureBlobStorage:\n\
+             - Alias: {}\n\
+             - Storage dir: {:?}\n\
+             - Hardware backed: false\n\
+             - Stored keys: {:?}",
+            self.alias, self.storage_dir, keys
+        )
+    }
+}
+
+// =============================================================================
+// Legacy-key supersession notice (CIRISVerify#141/#145)
+// =============================================================================
+
+/// A legacy at-rest key artifact that was archived because a higher-tier backend
+/// minted a fresh master for the same alias (storage-backend drift between
+/// installs). Non-destructive: the file is renamed, never deleted.
+#[derive(Debug, Clone)]
+#[cfg(feature = "fs")]
+pub struct SupersededLegacyKey {
+    /// Where the legacy artifact used to live.
+    pub original: PathBuf,
+    /// Where it was moved (`*.superseded-pre-v8`), retained for recovery.
+    pub archived: PathBuf,
+}
+
+/// Suffix appended when archiving a superseded legacy key artifact.
+#[cfg(feature = "fs")]
+const SUPERSEDED_SUFFIX: &str = "superseded-pre-v8";
+
+/// Proof that a higher-tier backend **actually minted into that tier**
+/// (CIRISVerify#292).
+///
+/// Supersession means "a higher tier replaced a lower one". That is only true
+/// once the higher-tier mint has *succeeded* and *landed in the claimed tier* —
+/// and before 17.0.0 nothing checked either. Both call sites archived **before**
+/// minting, on intent rather than outcome, so a Secure Enclave init that fell
+/// back to the keychain (or a TPM seal that failed outright) still archived the
+/// lower-tier material. Since the archiver's own matcher covers exactly what the
+/// software tier writes (`{alias}.master.key`, `{alias}.*.blob`), a fresh home
+/// where software minted first had its **own, seconds-old** key archived as a
+/// "prior install" — stranding a registered federation key and breaking first-run
+/// claim on macOS (CIRISServer#595) and node identity on the iOS simulator
+/// (CIRISServer#608).
+///
+/// This is a witness type rather than a `bool` parameter so the fallback case is
+/// **unrepresentable**: there is no way to reach the archiver without having
+/// asked the backend, after the mint, whether the key really landed in the
+/// higher tier. A call site cannot forget the check, which is the difference
+/// between fixing an instance and fixing the class.
+#[derive(Debug, Clone)]
+pub struct HigherTierMint<'a> {
+    backend: &'a str,
+}
+
+impl<'a> HigherTierMint<'a> {
+    /// Witness a completed higher-tier mint.
+    ///
+    /// `landed_in_tier` MUST be the backend's own **post-mint** observation —
+    /// e.g. Secure Enclave storage's `is_secure_enclave` after
+    /// `generate_wrapper_key` returned `Ok`, or a TPM seal that was written and
+    /// read back. Passing a pre-mint assumption reintroduces #292.
+    ///
+    /// Returns `None` when the mint did not land in the claimed tier, in which
+    /// case **nothing may be archived**: a backend that fell back is not a
+    /// higher tier, it *is* the lower tier.
+    #[must_use]
+    pub fn witness(backend: &'a str, landed_in_tier: bool) -> Option<Self> {
+        landed_in_tier.then_some(Self { backend })
+    }
+
+    /// The backend name, for the supersession log line.
+    #[must_use]
+    pub fn backend(&self) -> &str {
+        self.backend
+    }
+}
+
+/// Archive any **prior-install** at-rest artifacts for `alias` that a
+/// now-completed higher-tier mint supersedes — renamed to
+/// `*.superseded-pre-v8`, never deleted, and announced loudly rather than
+/// silently orphaned (CIRISVerify#141/#145).
+///
+/// This is the v8 "rotate, don't migrate" handling: hardware keys can't be
+/// exported to migrate, so a fresh hardware key supersedes the old one and the
+/// old material is archived for recovery.
+///
+/// **Call this only AFTER the mint has succeeded**, which
+/// [`HigherTierMint::witness`] is what enforces — see that type for the failure
+/// this ordering caused (CIRISVerify#292).
+///
+/// Returns what was archived (empty if nothing prior existed). Callers should
+/// surface it rather than discard it: the keyring cannot know whether an
+/// archived artifact is a *registered* federation key, but the host can, and
+/// only the host can decide what that means.
+#[cfg(feature = "fs")]
+pub fn archive_superseded_legacy_keys(
+    alias: &str,
+    storage_dir: &std::path::Path,
+    mint: &HigherTierMint<'_>,
+) -> Vec<SupersededLegacyKey> {
+    let new_backend = mint.backend();
+    // Legacy at-rest artifacts a prior install may have written under `alias`:
+    //  - software:   `{alias}.master.key`, `{alias}.*.blob`
+    //  - pre-v8 TPM: `{alias}.tpm_seal`, `{alias}.*.tpm_blob`, `{alias}.tpm_softfallback`
+    // (the new plugin tier writes `{alias}.tpmplugin_seal` / `{alias}.*.tpmp_blob`,
+    //  which are NOT matched here.)
+    let is_legacy = |name: &str| -> bool {
+        let p = format!("{alias}.");
+        if !name.starts_with(&p) {
+            return false;
+        }
+        name == format!("{alias}.master.key")
+            || name == format!("{alias}.tpm_seal")
+            || name == format!("{alias}.tpm_softfallback")
+            || name.ends_with(".blob")
+            || name.ends_with(".tpm_blob")
+    };
+
+    let mut archived = Vec::new();
+    let Ok(entries) = std::fs::read_dir(storage_dir) else {
+        return archived;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.ends_with(SUPERSEDED_SUFFIX) || !is_legacy(&name) {
+            continue;
+        }
+        let original = entry.path();
+        let dest = storage_dir.join(format!("{name}.{SUPERSEDED_SUFFIX}"));
+        match std::fs::rename(&original, &dest) {
+            Ok(()) => {
+                tracing::warn!(
+                    alias = %alias,
+                    backend = %new_backend,
+                    legacy = %original.display(),
+                    archived = %dest.display(),
+                    "KEY SUPERSEDED — a higher-tier backend minted a FRESH key for this alias and \
+                     the mint landed in that tier; a prior-install key was found and ARCHIVED (not \
+                     deleted, not silently orphaned). The fresh key is the active one. NOTE: the \
+                     archived key MAY be a registered federation key — the pre-17.0.0 text here \
+                     claimed no FedIDs existed, which stopped being true once fed-IDs were minted \
+                     and registered (CIRISVerify#292). The keyring cannot tell; the host must check \
+                     the returned list against its registry and rotate via Persist supersede if so."
+                );
+                archived.push(SupersededLegacyKey {
+                    original,
+                    archived: dest,
+                });
+            },
+            Err(e) => {
+                tracing::warn!(
+                    alias = %alias,
+                    legacy = %original.display(),
+                    error = %e,
+                    "Found a prior-install key but could not archive it (left in place)."
+                );
+            },
+        }
+    }
+    archived
+}
+
+// =============================================================================
+// Factory Function
+// =============================================================================
+
+/// The tier an alias's key material already lives in, read off the files in
+/// `storage_dir` (CIRISVerify#311).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "fs")]
+pub enum ExistingTier {
+    /// The TPM plugin tier: a `{alias}.tpmplugin_seal`, with or without blobs.
+    PluginTpm,
+    /// The software tier: a `{alias}.master.key`.
+    Software,
+    /// The platform secure element (Secure Enclave / Android Keystore):
+    /// blobs (`.blob` / `.enc`) with no software master.
+    PlatformSecureElement,
+    /// Nothing on disk for this alias: a genuinely fresh home.
+    None,
+}
+
+#[cfg(feature = "fs")]
+fn alias_files(alias: &str, storage_dir: &std::path::Path) -> Vec<String> {
+    let prefix = format!("{alias}.");
+    std::fs::read_dir(storage_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|n| n.starts_with(&prefix))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Which tier holds this alias's keys, by the artifacts present.
+///
+/// - plugin blobs (`{alias}.*.tpmp_blob`) → the plugin tier;
+/// - a software master (`{alias}.master.key`) → the software tier;
+/// - a plugin seal with no blobs → the plugin tier (nothing else to strand);
+/// - secure-element blobs (`.blob` / `.enc`) with no software master → the
+///   platform secure element;
+/// - otherwise nothing.
+#[must_use]
+#[cfg(feature = "fs")]
+pub fn existing_tier(alias: &str, storage_dir: &std::path::Path) -> ExistingTier {
+    let files = alias_files(alias, storage_dir);
+    let has = |pred: &dyn Fn(&str) -> bool| files.iter().any(|n| pred(n));
+    if has(&|n| n.ends_with(".tpmp_blob")) {
+        return ExistingTier::PluginTpm;
+    }
+    if has(&|n| n == format!("{alias}.master.key")) {
+        return ExistingTier::Software;
+    }
+    if has(&|n| n == format!("{alias}.tpmplugin_seal")) {
+        return ExistingTier::PluginTpm;
+    }
+    if has(&|n| n.ends_with(".blob") || n.ends_with(".enc")) {
+        return ExistingTier::PlatformSecureElement;
+    }
+    ExistingTier::None
+}
+
+/// Undo a pre-#311 supersession that stranded the key (CIRISVerify#311 ask 3).
+///
+/// Before 20.3.0 a re-open under a newly visible higher tier minted that
+/// tier's master and renamed the live software key to `*.superseded-pre-v8`
+/// without writing anything into the new tier, so every later load answered
+/// `KeyNotFound`. A home in that state has a superseded software master and
+/// **no live blob in any tier**; restoring is then lossless — the archived
+/// files are the only copy of the key. Returns the restored paths. A home with
+/// any live blob is left alone: something was written after the archive, and
+/// choosing between them is the host's decision, not this function's.
+#[cfg(feature = "fs")]
+pub fn restore_stranded_software_key(alias: &str, storage_dir: &std::path::Path) -> Vec<PathBuf> {
+    let files = alias_files(alias, storage_dir);
+    let superseded_master = format!("{alias}.master.key.{SUPERSEDED_SUFFIX}");
+    let live_blob = |n: &String| {
+        !n.ends_with(SUPERSEDED_SUFFIX)
+            && (n.ends_with(".tpmp_blob") || n.ends_with(".blob") || n.ends_with(".enc"))
+    };
+    if !files.contains(&superseded_master)
+        || files.iter().any(|n| n == &format!("{alias}.master.key"))
+        || files.iter().any(live_blob)
+    {
+        return Vec::new();
+    }
+    let mut restored = Vec::new();
+    for name in files.iter().filter(|n| n.ends_with(SUPERSEDED_SUFFIX)) {
+        let original = &name[..name.len() - SUPERSEDED_SUFFIX.len() - 1];
+        let (from, to) = (storage_dir.join(name), storage_dir.join(original));
+        if to.exists() {
+            continue;
+        }
+        match std::fs::rename(&from, &to) {
+            Ok(()) => restored.push(to),
+            Err(e) => tracing::warn!(
+                alias = %alias,
+                archived = %from.display(),
+                error = %e,
+                "could not restore a superseded key file"
+            ),
+        }
+    }
+    if !restored.is_empty() {
+        tracing::warn!(
+            alias = %alias,
+            restored = restored.len(),
+            "KEY RESTORED — this home's software key had been superseded by a higher-tier \
+             master that never received it (CIRISVerify#311). The archived software key was \
+             the only copy and is the active key again."
+        );
+    }
+    restored
+}
+
+/// Open the secure storage for `alias`, **in the tier its keys already live
+/// in** (CIRISVerify#311).
+///
+/// A home that already holds key material reopens that tier and nothing
+/// else: becoming able to reach a better tier later (a TPM plugin that turns
+/// visible, a signed macOS binary) never moves an existing key, mints a new
+/// master, or supersedes anything. Only a fresh alias, with nothing on disk,
+/// gets the best tier available now (TPM plugin, then the platform's secure
+/// element, then software). A home stranded by the pre-#311 behaviour is
+/// restored first ([`restore_stranded_software_key`]). If the tier the keys
+/// live in is unavailable (the plugin gone, say) this fails rather than falling
+/// back, because falling back is how a key ends up unreadable.
+///
+/// # Arguments
+/// * `alias` - Prefix for stored secrets
+/// * `storage_dir` - Directory for file-based storage
+///
+/// # Returns
+/// A boxed `SecureBlobStorage` implementation.
+#[cfg(feature = "fs")]
+pub fn create_platform_storage(
+    alias: impl Into<String>,
+    storage_dir: impl Into<PathBuf>,
+) -> Result<Box<dyn SecureBlobStorage>, KeyringError> {
+    let alias = alias.into();
+    let storage_dir = storage_dir.into();
+
+    restore_stranded_software_key(&alias, &storage_dir);
+    match existing_tier(&alias, &storage_dir) {
+        ExistingTier::Software => {
+            tracing::debug!(alias = %alias, "reopening the software tier this alias lives in");
+            return Ok(Box::new(SoftwareSecureBlobStorage::new(
+                alias,
+                storage_dir,
+            )?));
+        },
+        ExistingTier::PluginTpm => {
+            #[cfg(feature = "tpm-plugin")]
+            {
+                return PluginTpmSecureBlobStorage::new(&alias, &storage_dir)
+                    .map(|s| Box::new(s) as Box<dyn SecureBlobStorage>)
+                    .map_err(|e| KeyringError::HardwareError {
+                        reason: format!(
+                            "alias {alias} is sealed under the TPM plugin, which is unavailable \
+                             ({e}); refusing to fall back to another tier (CIRISVerify#311)"
+                        ),
+                    });
+            }
+            #[cfg(not(feature = "tpm-plugin"))]
+            {
+                return Err(KeyringError::NotSupported {
+                    operation: format!(
+                        "alias {alias} is sealed under the TPM plugin, and this build has no \
+                         tpm-plugin support"
+                    ),
+                });
+            }
+        },
+        ExistingTier::PlatformSecureElement | ExistingTier::None => {},
+    }
+    #[cfg(feature = "tpm-plugin")]
+    let skip_plugin = existing_tier(&alias, &storage_dir) == ExistingTier::PlatformSecureElement;
+
+    // Runtime-loaded TPM plugin (CIRISVerify#130/#141) — the keyring's sole TPM
+    // backend as of v8.0.0. TPM custody works wherever the plugin .so + a device
+    // exist, incl. the wheel cdylib, musl, and any target — with no tss-esapi
+    // link. `new` returns NotSupported when no plugin/TPM is present, so this is
+    // a no-op fall-through on mobile/desktop
+    // without one.
+    #[cfg(feature = "tpm-plugin")]
+    if !skip_plugin {
+        match PluginTpmSecureBlobStorage::new(&alias, &storage_dir) {
+            Ok(storage) => {
+                tracing::info!(
+                    alias = %alias,
+                    "Using ciris-tpm-plugin (dlopen) TPM-backed secure storage for wallet seeds"
+                );
+                return Ok(Box::new(storage));
+            },
+            Err(e) => {
+                tracing::debug!(
+                    alias = %alias,
+                    error = %e,
+                    "TPM plugin storage unavailable, continuing backend selection"
+                );
+            },
+        }
+    }
+
+    // Android Keystore (hardware-backed on supported devices)
+    #[cfg(target_os = "android")]
+    {
+        match AndroidKeystoreSecureBlobStorage::new(&alias, &storage_dir) {
+            Ok(storage) => {
+                tracing::info!(
+                    alias = %alias,
+                    hw_backed = storage.is_hardware_backed(),
+                    "Using Android Keystore-backed secure storage for wallet seeds"
+                );
+                return Ok(Box::new(storage));
+            },
+            Err(e) => {
+                tracing::warn!(
+                    alias = %alias,
+                    error = %e,
+                    "Android Keystore storage initialization failed, falling back to software"
+                );
+            },
+        }
+    }
+
+    // iOS/macOS Secure Enclave
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        match SecureEnclaveSecureBlobStorage::new(&alias, &storage_dir) {
+            Ok(storage) => {
+                // The constructor may succeed yet still fall back to a
+                // keychain/software P-256 key (e.g. an unsigned macOS CLI
+                // process: SE keygen → errSecMissingEntitlement). Don't name the
+                // Enclave unless the master is actually SE-held — a
+                // "Secure Enclave-backed ... hw_backed=false" line reads, to an
+                // operator, as "it used the Enclave" when it did NOT (#139).
+                if storage.is_hardware_backed() {
+                    tracing::info!(
+                        alias = %alias,
+                        hw_backed = true,
+                        "secure storage: Secure Enclave (hardware-backed) for wallet seeds"
+                    );
+                } else {
+                    tracing::warn!(
+                        alias = %alias,
+                        hw_backed = false,
+                        "secure storage: KEYCHAIN FALLBACK — Secure Enclave unavailable, key is \
+                         software-at-rest (custody degraded; on a macOS CLI this is an \
+                         entitlement/code-signing gap, not a hardware fault)"
+                    );
+                }
+                return Ok(Box::new(storage));
+            },
+            Err(e) => {
+                tracing::warn!(
+                    alias = %alias,
+                    error = %e,
+                    "Secure Enclave storage initialization failed, falling back to software"
+                );
+            },
+        }
+    }
+
+    // Fall back to software storage
+    tracing::info!(
+        alias = %alias,
+        "Using software-only secure storage for wallet seeds"
+    );
+
+    Ok(Box::new(SoftwareSecureBlobStorage::new(
+        alias,
+        storage_dir,
+    )?))
+}
+
+/// The [`SecureBlobStorage`] contract, as assertions every backend's tests run.
+///
+/// Backends were tested separately, each against its own idea of the trait,
+/// and one of them reported an absent key as `StorageFailed` - which left the
+/// sealed signers able to open keys under it but never create one
+/// (CIRISVerify#288). Checking each backend against ONE definition is what
+/// stops that recurring.
+#[cfg(all(test, feature = "fs"))]
+pub(crate) mod contract {
+    use super::SecureBlobStorage;
+    use crate::error::KeyringError;
+
+    /// An absent key is `KeyNotFound` - the variant `open_or_create` mints on.
+    pub(crate) fn absent_key_is_key_not_found(storage: &dyn SecureBlobStorage) {
+        let key_id = "contract.never-stored";
+        assert!(!storage.exists(key_id), "precondition: key must be absent");
+        match storage.load(key_id) {
+            Err(KeyringError::KeyNotFound { .. }) => {},
+            other => panic!(
+                "load() of an absent key must be KeyNotFound (open_or_create mints only on \
+                 that); got {other:?}"
+            ),
+        }
+    }
+
+    /// What was stored is what loads, and `exists` agrees with `load`.
+    pub(crate) fn store_load_round_trips(storage: &dyn SecureBlobStorage) {
+        let key_id = "contract.round-trip";
+        let data = b"contract secret bytes";
+        storage.store(key_id, data).expect("store");
+        assert!(storage.exists(key_id), "exists() after store");
+        assert_eq!(storage.load(key_id).expect("load"), data);
+        storage.delete(key_id).expect("delete");
+        assert!(!storage.exists(key_id), "exists() after delete");
+        absent_key_is_key_not_found_named(storage, key_id);
+    }
+
+    /// A durable store loads back as `store` does, overwrites, keeps its
+    /// promise here, and leaves no temporary file.
+    pub(crate) fn durable_store_round_trips(storage: &dyn SecureBlobStorage) {
+        storage
+            .check_durable()
+            .expect("a temp dir keeps the promise");
+        let key_id = "contract-durable";
+        storage
+            .store_durable(key_id, b"first")
+            .expect("store_durable");
+        storage
+            .store_durable(key_id, b"second")
+            .expect("store_durable");
+        assert!(storage.exists(key_id));
+        assert_eq!(storage.load(key_id).expect("load"), b"second");
+        assert!(storage
+            .list_keys()
+            .expect("list")
+            .contains(&key_id.to_string()));
+        storage.delete(key_id).expect("delete");
+        absent_key_is_key_not_found_named(storage, key_id);
+    }
+
+    fn absent_key_is_key_not_found_named(storage: &dyn SecureBlobStorage, key_id: &str) {
+        assert!(
+            matches!(storage.load(key_id), Err(KeyringError::KeyNotFound { .. })),
+            "load() after delete must be KeyNotFound"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "fs"))]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    // ---- CIRISVerify#311: a re-open uses the tier the key lives in ----
+
+    fn software_home(dir: &std::path::Path, alias: &str) {
+        let s = SoftwareSecureBlobStorage::new(alias, dir).unwrap();
+        s.store("ed25519.seed", &[7u8; 32]).unwrap();
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_software_home_reopens_in_software_and_nothing_is_renamed() {
+        let dir = TempDir::new().unwrap();
+        software_home(dir.path(), "a");
+        let before = names(dir.path());
+        assert_eq!(existing_tier("a", dir.path()), ExistingTier::Software);
+        let storage = create_platform_storage("a", dir.path()).unwrap();
+        assert_eq!(storage.load("ed25519.seed").unwrap(), vec![7u8; 32]);
+        assert_eq!(
+            names(dir.path()),
+            before,
+            "a re-open must not touch the files"
+        );
+    }
+
+    /// The exact state the pre-#311 re-open left: a minted plugin seal with no
+    /// blobs beside the superseded software pair. It must come back readable.
+    #[test]
+    fn a_stranded_home_is_restored_and_the_key_loads_again() {
+        let dir = TempDir::new().unwrap();
+        software_home(dir.path(), "a");
+        for n in names(dir.path()) {
+            std::fs::rename(
+                dir.path().join(&n),
+                dir.path().join(format!("{n}.{SUPERSEDED_SUFFIX}")),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("a.tpmplugin_seal"), b"sealed-master").unwrap();
+        assert_eq!(existing_tier("a", dir.path()), ExistingTier::PluginTpm);
+
+        let storage = create_platform_storage("a", dir.path()).unwrap();
+        assert_eq!(storage.load("ed25519.seed").unwrap(), vec![7u8; 32]);
+        assert_eq!(existing_tier("a", dir.path()), ExistingTier::Software);
+        assert!(names(dir.path())
+            .iter()
+            .all(|n| !n.ends_with(SUPERSEDED_SUFFIX)));
+    }
+
+    /// Something was written after the archive: choosing is the host's call,
+    /// so nothing is restored.
+    #[test]
+    fn restore_leaves_a_home_with_a_live_blob_alone() {
+        let dir = TempDir::new().unwrap();
+        software_home(dir.path(), "a");
+        for n in names(dir.path()) {
+            std::fs::rename(
+                dir.path().join(&n),
+                dir.path().join(format!("{n}.{SUPERSEDED_SUFFIX}")),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("a.ed25519.seed.tpmp_blob"), b"x").unwrap();
+        assert!(restore_stranded_software_key("a", dir.path()).is_empty());
+    }
+
+    #[test]
+    fn existing_tier_reads_the_artifacts() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(existing_tier("a", dir.path()), ExistingTier::None);
+        std::fs::write(dir.path().join("a.x.enc"), b"").unwrap();
+        assert_eq!(
+            existing_tier("a", dir.path()),
+            ExistingTier::PlatformSecureElement
+        );
+        std::fs::write(dir.path().join("a.master.key"), b"").unwrap();
+        assert_eq!(existing_tier("a", dir.path()), ExistingTier::Software);
+        std::fs::write(dir.path().join("a.x.tpmp_blob"), b"").unwrap();
+        assert_eq!(existing_tier("a", dir.path()), ExistingTier::PluginTpm);
+        // Another alias's files never count.
+        assert_eq!(existing_tier("b", dir.path()), ExistingTier::None);
+    }
+
+    #[test]
+    fn software_storage_honours_the_absent_key_contract() {
+        let dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("contract", dir.path()).unwrap();
+        contract::absent_key_is_key_not_found(&storage);
+        contract::store_load_round_trips(&storage);
+    }
+
+    #[test]
+    fn software_storage_stores_durably() {
+        let dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("contract", dir.path()).unwrap();
+        contract::durable_store_round_trips(&storage);
+        // Only the master key is left; no temporary or probe file.
+        assert_eq!(names(dir.path()), vec!["contract.master.key".to_string()]);
+    }
+
+    /// A storage with no durable store of its own refuses it, and says so.
+    #[test]
+    fn a_storage_without_a_durable_store_refuses_it() {
+        struct Plain;
+        impl SecureBlobStorage for Plain {
+            fn store(&self, _: &str, _: &[u8]) -> Result<(), KeyringError> {
+                Ok(())
+            }
+            fn load(&self, k: &str) -> Result<Vec<u8>, KeyringError> {
+                Err(KeyringError::KeyNotFound {
+                    alias: k.to_string(),
+                })
+            }
+            fn exists(&self, _: &str) -> bool {
+                false
+            }
+            fn delete(&self, _: &str) -> Result<(), KeyringError> {
+                Ok(())
+            }
+            fn list_keys(&self) -> Result<Vec<String>, KeyringError> {
+                Ok(Vec::new())
+            }
+            fn is_hardware_backed(&self) -> bool {
+                false
+            }
+            fn diagnostics(&self) -> String {
+                String::new()
+            }
+        }
+        assert!(matches!(
+            Plain.store_durable("k", b"v"),
+            Err(KeyringError::NotSupported { .. })
+        ));
+        assert!(matches!(
+            Plain.check_durable(),
+            Err(KeyringError::NotSupported { .. })
+        ));
+    }
+
+    /// CIRISVerify#292: a backend that FELL BACK is not a higher tier, so it
+    /// must not be able to supersede anything — and the type makes that
+    /// unrepresentable rather than relying on a call site to check.
+    ///
+    /// This is the regression guard for the defect that broke first-run claim on
+    /// macOS (CIRISServer#595) and node identity on the iOS simulator
+    /// (CIRISServer#608): Secure Enclave init failed, storage fell back to the
+    /// keychain, and the pre-17.0.0 code had already archived the software
+    /// tier's own seconds-old key as a "prior install".
+    #[test]
+    fn a_fallback_cannot_supersede_anything() {
+        assert!(
+            HigherTierMint::witness("secure-enclave", false).is_none(),
+            "a mint that did not land in the claimed tier must yield no witness, \
+             so `archive_superseded_legacy_keys` is unreachable for it"
+        );
+        assert!(HigherTierMint::witness("ciris-tpm-plugin", false).is_none());
+        // And the positive case still works, or the guard proves nothing.
+        let mint = HigherTierMint::witness("secure-enclave", true).expect("landed");
+        assert_eq!(mint.backend(), "secure-enclave");
+    }
+
+    /// The same-session case the issue reports: the software tier's own files
+    /// are exactly what the matcher looks for, so if a fallback could archive,
+    /// it would archive the key this process just minted. With no witness
+    /// obtainable there is no call to make.
+    #[test]
+    fn software_tier_artifacts_survive_a_failed_higher_tier_mint() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        // What SoftwareSecureBlobStorage writes, moments ago, this session.
+        std::fs::write(p.join("agent.master.key"), b"this-session").unwrap();
+        std::fs::write(p.join("agent.ed25519.seed.blob"), b"this-session").unwrap();
+
+        // Secure Enclave init failed → keychain fallback → no witness.
+        assert!(HigherTierMint::witness("secure-enclave", false).is_none());
+
+        // Nothing was archived, because nothing could be.
+        assert!(p.join("agent.master.key").exists());
+        assert!(p.join("agent.ed25519.seed.blob").exists());
+        let archived: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(SUPERSEDED_SUFFIX))
+            .collect();
+        assert!(archived.is_empty(), "a fallback archived {archived:?}");
+    }
+
+    #[test]
+    fn archive_superseded_legacy_keys_is_non_destructive_and_scoped() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        // A prior software install left a master + a blob under alias "agent".
+        std::fs::write(p.join("agent.master.key"), b"old-master").unwrap();
+        std::fs::write(p.join("agent.identity.blob"), b"old-blob").unwrap();
+        // Unrelated alias + the NEW plugin tier's own files must be left alone.
+        std::fs::write(p.join("other.master.key"), b"keep").unwrap();
+        std::fs::write(p.join("agent.tpmplugin_seal"), b"new-tier").unwrap();
+
+        let mint = HigherTierMint::witness("ciris-tpm-plugin", true).expect("mint landed");
+        let archived = archive_superseded_legacy_keys("agent", p, &mint);
+
+        // Both legacy artifacts archived (renamed), never deleted.
+        assert_eq!(archived.len(), 2, "master + blob archived");
+        assert!(!p.join("agent.master.key").exists());
+        assert!(!p.join("agent.identity.blob").exists());
+        assert!(p.join("agent.master.key.superseded-pre-v8").exists());
+        assert!(p.join("agent.identity.blob.superseded-pre-v8").exists());
+        // Content preserved (archived, not lost).
+        assert_eq!(
+            std::fs::read(p.join("agent.master.key.superseded-pre-v8")).unwrap(),
+            b"old-master"
+        );
+        // Other alias + the new tier untouched.
+        assert!(p.join("other.master.key").exists());
+        assert!(p.join("agent.tpmplugin_seal").exists());
+
+        // Idempotent: a second sweep finds nothing new (already archived).
+        let mint = HigherTierMint::witness("ciris-tpm-plugin", true).expect("mint landed");
+        assert!(archive_superseded_legacy_keys("agent", p, &mint).is_empty());
+    }
+
+    #[test]
+    fn test_software_storage_roundtrip() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("test", temp_dir.path()).unwrap();
+
+        let secret = b"my secret data";
+        storage.store("test.key", secret).unwrap();
+
+        assert!(storage.exists("test.key"));
+
+        let loaded = storage.load("test.key").unwrap();
+        assert_eq!(loaded, secret);
+    }
+
+    #[test]
+    fn test_software_storage_multiple_keys() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("test", temp_dir.path()).unwrap();
+
+        storage.store("identity.ed25519", b"ed25519 seed").unwrap();
+        storage
+            .store("identity.wallet_seed", b"wallet seed")
+            .unwrap();
+
+        assert!(storage.exists("identity.ed25519"));
+        assert!(storage.exists("identity.wallet_seed"));
+
+        let keys = storage.list_keys().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&"identity.ed25519".to_string()));
+        assert!(keys.contains(&"identity.wallet_seed".to_string()));
+    }
+
+    #[test]
+    fn test_software_storage_delete() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("test", temp_dir.path()).unwrap();
+
+        storage.store("test.key", b"data").unwrap();
+        assert!(storage.exists("test.key"));
+
+        storage.delete("test.key").unwrap();
+        assert!(!storage.exists("test.key"));
+    }
+
+    #[test]
+    fn test_software_storage_overwrite() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("test", temp_dir.path()).unwrap();
+
+        storage.store("test.key", b"original").unwrap();
+        storage.store("test.key", b"updated").unwrap();
+
+        let loaded = storage.load("test.key").unwrap();
+        assert_eq!(loaded, b"updated");
+    }
+
+    #[test]
+    fn test_software_storage_not_found() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("test", temp_dir.path()).unwrap();
+
+        let result = storage.load("nonexistent");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_different_key_ids_different_ciphertexts() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = SoftwareSecureBlobStorage::new("test", temp_dir.path()).unwrap();
+
+        // Same data, different key IDs should produce different ciphertexts
+        let data = b"same data";
+        storage.store("key1", data).unwrap();
+        storage.store("key2", data).unwrap();
+
+        // Read raw files to verify they're different (due to different derived keys + random nonces)
+        let path1 = storage.blob_path("key1");
+        let path2 = storage.blob_path("key2");
+        let raw1 = std::fs::read(path1).unwrap();
+        let raw2 = std::fs::read(path2).unwrap();
+
+        assert_ne!(
+            raw1, raw2,
+            "Different key IDs should produce different ciphertexts"
+        );
+    }
+
+    #[test]
+    fn test_persistence_across_instances() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().to_path_buf();
+
+        // First instance
+        {
+            let storage = SoftwareSecureBlobStorage::new("test", &path).unwrap();
+            storage.store("persistent.key", b"persistent data").unwrap();
+        }
+
+        // New instance should be able to read the data
+        {
+            let storage = SoftwareSecureBlobStorage::new("test", &path).unwrap();
+            let loaded = storage.load("persistent.key").unwrap();
+            assert_eq!(loaded, b"persistent data");
+        }
+    }
+}

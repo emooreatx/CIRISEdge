@@ -1,0 +1,79 @@
+# CIRISVerify Cargo Configuration
+# Cross-compilation settings for all supported platforms
+
+[alias]
+# Convenience aliases
+xtask = "run --package xtask --"
+
+[build]
+# Parallel compilation
+jobs = 8
+
+[net]
+# Retry transient crate-index / download failures at the FETCH layer rather than
+# wrapping whole builds in a retry (which would also re-run deterministic compile
+# errors at 3x the cost). The CI workflows also export CARGO_NET_RETRY=10; keeping
+# it here means a newly-added workflow — or a local build — inherits it without
+# having to remember the env var.
+retry = 10
+
+[target.aarch64-linux-android]
+linker = "aarch64-linux-android24-clang"
+# 16KB page alignment for Android 15+ compatibility (allows useLegacyPackaging=true)
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.armv7-linux-androideabi]
+linker = "armv7a-linux-androideabi24-clang"
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+linker = "x86_64-linux-android24-clang"
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.aarch64-apple-ios]
+# Uses default Xcode toolchain
+
+[target.aarch64-apple-ios-sim]
+# Uses default Xcode toolchain
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-z,relro,-z,now"]
+
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+rustflags = ["-C", "link-arg=-Wl,-z,relro,-z,now"]
+
+[target.aarch64-unknown-linux-musl]
+# Home Assistant addon (Alpine Linux on Raspberry Pi)
+# Note: Build with `cross` which uses Docker to provide proper musl toolchain with libunwind
+rustflags = ["-C", "link-arg=-Wl,-z,relro,-z,now"]
+
+[target.x86_64-pc-windows-msvc]
+# Uses default MSVC toolchain
+
+# Development settings
+[env]
+RUST_BACKTRACE = "1"
+# ML-DSA-65 (FIPS 204) sign/verify use large stack buffers; in debug builds a
+# single op approaches the 2 MB default test-thread stack, so a test holding a
+# few hybrid identities live across a verify can overflow it. Raise the floor
+# for every thread cargo spawns (libtest + tokio workers). Release is unaffected.
+RUST_MIN_STACK = "8388608"
+
+[profile.dev]
+# Faster incremental builds
+opt-level = 0
+debug = true
+
+[profile.release]
+# Security hardening for release builds
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
+strip = false
