@@ -1,0 +1,49 @@
+name: fork timing
+
+# Throwaway, on its own branch only: how long each live_receipt test takes, one
+# at a time, on two commits. The branch is deleted when the run is done.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  time:
+    name: ${{ matrix.at.name }} ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        at:
+          - { name: main-9430b3f1, ref: 9430b3f18b044c508cedb96a96ae44c48dd00ac2 }
+          - { name: doors-c96528c7, ref: c96528c7aa64de8687523ab2d0db131a450458d0 }
+        run: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.at.ref }}
+      - name: the machine
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|MHz'; openssl speed -seconds 2 sha256 2>/dev/null | tail -1
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build
+        run: >-
+          cargo test --lib --no-run --message-format=json
+          --features "transport-reticulum mesh-harness test-anchor"
+          | jq -r 'select(.executable != null) | .executable' | tail -1 > bin.txt
+          && test -s bin.txt && cat bin.txt
+      # The variable only lets the built test program print each test's time.
+      - name: live_receipt_tests, one at a time
+        run: >-
+          RUSTC_BOOTSTRAP=1 "$(cat bin.txt)"
+          mesh::wire::blob::tests::live_receipt_tests
+          --test-threads=1 -Z unstable-options --report-time --show-output
