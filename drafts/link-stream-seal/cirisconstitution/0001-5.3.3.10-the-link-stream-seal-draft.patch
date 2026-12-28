@@ -1,0 +1,79 @@
+From d22000db91e436b09f2b1afa05f9099bca95b2f0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 06:18:38 +0000
+Subject: [PATCH 1/2] 5.3.3.10: the link-stream seal (draft)
+
+A carrier may deliver reliable ordered runs of bytes on a link beside the
+lanes. Such a link stream is no frame, so the per-frame seal does not
+cover it, and the lanes' 128-counter windows do not fit runs that overtake
+one another. E1 rule 3 asks that every byte on a link be under a hybrid
+transit seal.
+
+States the seal of a link stream after the replay window: a key for each
+link stream from the direction key, the link id and the stream's number;
+records counted within it and opened in order; the last record marked;
+a number accepted once and while less than 16,384 behind the highest had;
+which refusals close the link; what the seal does not cover. One sentence
+in E1 item 4 says a link stream is covered as a frame is.
+
+Draft for the next edition. No changelog entry, register row or version
+change: those are the editor's.
+
+The construction and its known answers are in CIRISVerify
+(ciris_crypto::transit::link_stream, docs/TRANSIT_HANDSHAKE_V2.md).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RmimP6TfxrCYv61HwzKEDF
+---
+ constitution/part_5_transport_substrate.md | 30 +++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/constitution/part_5_transport_substrate.md b/constitution/part_5_transport_substrate.md
+index 356d293..7ab73dd 100644
+--- a/constitution/part_5_transport_substrate.md
++++ b/constitution/part_5_transport_substrate.md
+@@ -753,12 +753,40 @@ aad   = 0x02 ‖ lane u8 ‖ phase u8 ‖ link_id[16]
+ 
+ The known answers of this seal are the verifier's, published at its tag ([CC 2.6.5](part_2_the_grammar.md#2.6.5)): 25 scripted receiver sequences.
+ 
++**The link-stream seal (normative).** A carrier may deliver, beside the lanes, reliable ordered runs of bytes on one link: a file, a long message, one picture of a call. Such a run is a **link stream**. It is not a stream of [CC 5.3.3.5](#5.3.3.5): it has no id, no publisher and no binding, and it ends with its link. Many run at once and they overtake one another, so the lanes' counters and windows do not fit them: a link stream that waited behind 128 others would be refused. A link stream is not a frame either, and the carrier's own encryption of it is classical. So every link stream travels under this seal, with a key of its own:
++
++```
++k_s    = HKDF-SHA256(ikm = k_dir(phase), salt = link_id[16],
++                     info = "CIRIS-E1-LINK-STREAM-V1" ‖ number u64_be)
++meta   = 0x01 ‖ phase u8 ‖ number u64_be ‖ AES-256-GCM(k_s, nonce(0, 0), aad, m) ‖ tag[16]
++record = head u32_be ‖ AES-256-GCM(k_s, nonce(last, n), aad, unit) ‖ tag[16]        n = 1, 2, …
++head   = last << 31 | len              len = the unit's length + 16
++nonce  = 0x06 ‖ 0x0000 ‖ last u8 ‖ n u64_be
++aad    = 0x01 ‖ 0x06 ‖ phase u8 ‖ link_id[16] ‖ number u64_be
++```
++
++`k_dir(phase)` is the per-frame seal's direction key of the phase the link stream is opened in, and the link stream keeps it to its end. `number` names the link stream: a sender counts the link streams it opens on a link from 0, one count for each direction, never uses a number twice on that link, and counts on across the phase change. `meta` is what the carrier sends ahead of a link stream's bytes, and `m`, at most 65,509 bytes, is the link stream's own opening message. Its bytes are one or more records. A unit is at most 16,384 bytes and may be empty. The last record, and only it, has `last` set, so a link stream that was cut short does not read as a whole one. `n` is not sent: records open in the order they arrive. `number` changes the key and `n` makes the nonce, so no key and nonce pair repeats. The byte `0x06` stands where a frame's lane does and is no lane.
++
++**When a link stream may be opened.** A node opens a link stream, and accepts one, only on a link that is attributed, and not while a promotion is under way on it. One that arrives outside those times is refused unread. A sender opens its link streams in phase 1 once it has sent or received the promotion's confirmation.
++
++**The receiver of a link stream.** The receiver reads the sealed meta first:
++
++- a version other than 0x01, a phase of 2 or more, a phase-1 link stream before the promotion, a sealed meta shorter than 26 bytes, or a meta of a held phase that does not open closes the link;
++- a phase-0 link stream after phase 0 is retired is dropped unopened and counted, and the link stays open. Phase 0 is retired for link streams once a phase-1 meta opens, or when the handshake budget expires;
++- a meta that opens under a number the receiver has had, or one 16,384 or more behind the highest it has had, is dropped and counted, and the link stays open. A meta that does not open never moves that window. A sender whose link stream was dropped opens it again under a new number;
++- a record that does not open, a `len` under 16 or over 16,400, or a byte after the last record closes the link;
++- a link stream that ends with no last record is dropped. Nothing of it counts as received, and the link stays open.
++
++**What the link-stream seal does not cover.** The ten clear bytes ahead of the sealed meta, each record's `head`, and what the carrier itself says about a link stream: its own ids, offsets, order of sending, acknowledgements and flow control. A node puts nothing there that a relay must not learn. What a link stream is, and how it ranks beside others, goes in `m`.
++
++The known answers of the link-stream seal are the verifier's, published at its tag ([CC 2.6.5](part_2_the_grammar.md#2.6.5)): 6 whole link streams and 38 scripted receiver sequences.
++
+ **E1, in full.** The two-layer rule, in numbered sentences:
+ 
+ 1. Transit-key is a **hop-by-hop transport wrap around content already sealed under the E2E epoch DEK** (two independent crypto layers). It MUST NOT replace the cascade — a relay never sees plaintext. *Relay* in E1 means a transport node forwarding Link frames. A **member relay**, a member forwarding a call's chunks over the member relay tree ([CC 6.1.6](part_6_the_coherence_mathematics.md#6.1.6)), is a different object with its own name. Transit-key is for path-confidentiality; epoch-DEK is for end-to-end content confidentiality.
+ 2. **PQC in transit — the layered posture (normative).** The RNS link layer is classical (ephemeral X25519, Ed25519, AES-256-CBC + HMAC) and is **not relied on for post-quantum confidentiality**: the RNS link request is a fixed X25519‖Ed25519 layout, and a link-level ML-KEM would break interoperability with Python RNS.
+ 3. The guarantee is carried above it, in three layers, all of them required: every content key that is wrapped is wrapped X25519 + ML-KEM-768 (the at-rest cascade, `wrap_algorithm: v2`, [CC 5.1](#5.1)); every federation record carries the composite signature ([CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7)); and **every byte an edge sends over an RNS link, apart from the handshake and the one route exchange of item 9, MUST be under a hybrid transit seal** keyed by an X25519 + ML-KEM-768 exchange bound to that link's `link_id` and to a transit pair **authenticated to the identity the initiator means to reach** (that identity's own hybrid-signed binding, a Rooted binding, or a pairing pin — never a bare or unsigned announce). An unrecorded live call's key is wrapped for no one and is derived inside its MLS group under the hybrid suite ([CC 5.1](#5.1)).
+-4. That seal is the [CC 3.3.6.2](part_3_the_namespace.md) transit KEX, run once per link as its first frame and covering every frame that follows (replication, membership, pairing and the device-join request, chat row headers, the A/V outer seal alike), not only the A/V hop. On the pairing plane the initiator has no owner yet; the seal still binds its self-signed node key, never an anonymous one ([CC 3.2](part_3_the_namespace.md), adding a device, (e)). The transit-key wrap E1 names is that seal.
++4. That seal is the [CC 3.3.6.2](part_3_the_namespace.md) transit KEX, run once per link as its first frame and covering every frame that follows (replication, membership, pairing and the device-join request, chat row headers, the A/V outer seal alike), not only the A/V hop. A link stream is covered as a frame is, by the link-stream seal above, keyed from the same exchange. On the pairing plane the initiator has no owner yet; the seal still binds its self-signed node key, never an anonymous one ([CC 3.2](part_3_the_namespace.md), adding a device, (e)). The transit-key wrap E1 names is that seal.
+ 5. **The pre-seal route fetch.** A dialler that holds no pair for the node it means to reach — two strangers on a bare mesh, each holding only the other's announce, which cannot carry a post-quantum pair — opens the link and sends, as its first frame, a **route request** naming the dialled key and saying whether it holds that key's record; the responder answers with its own hybrid-signed `transport_destination` row (and its own key record, when the dialler says it holds none) and nothing else, and only for its own key, from its own live row carrying a pair.
+ 6. A stranger cannot check a row's hybrid signature without the signer's public record, which an announce does not carry; the key record is the same self-signed public row any holder serves to whoever asks for it, so sending it discloses nothing more. A record so received authenticates nothing by itself: an adversary who could forge the classical signature at connection time would mint a record carrying the real Ed25519 key and its own ML-DSA-65 key and sign both. The dialler therefore binds the received record to what it held before dialling: the node's thumbprint in the code that named it ([CC 2.6.8](part_2_the_grammar.md#2.6.8)), a record it already holds from the key plane, or a Rooted binding ([CC 5.3.4](#5.3.4)); a dialler holding none of these fails closed. The exchange itself is post-quantum against a passive adversary whatever the dialler held; the binding of the responder's identity is only as strong as that anchor.
+ 7. The dialler checks that the signer and subject of each row equal the dialled key before it stores anything, admits the key record through the key door (proof of possession and the [CC 2.6.8](part_2_the_grammar.md#2.6.8) thumbprint), admits the route row through authenticated admission, verifies it under the rule above (thumbprint, in-row separation, signature), and only then runs the handshake; a row signed by or about another key is refused and never stored.
+-- 
+2.43.0
+

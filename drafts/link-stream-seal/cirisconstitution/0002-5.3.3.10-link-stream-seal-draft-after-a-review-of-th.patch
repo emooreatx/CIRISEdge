@@ -1,0 +1,65 @@
+From 3835e1524d373f1209620d59fea74211ee721004 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 06:38:01 +0000
+Subject: [PATCH 2/2] 5.3.3.10: link-stream seal draft, after a review of the
+ construction
+
+Follows CIRISVerify's second commit on the seal:
+
+- phase 0 is retired for link streams by the handshake budget alone;
+- a link stream is opened only on an attributed link and only to an end
+  that said it reads them there; the rule that refused every link stream
+  during a promotion is gone;
+- a sealed meta is at most 65,535 bytes, a link stream at most 2^32
+  records, and one that ends inside a record is cut short;
+- what follows from the carrier's unsealed word: meaning is read from
+  the opening message alone, and what a link stream carries is safe to
+  receive twice or names itself.
+
+Still a draft for the next edition: no changelog entry, register row or
+version change.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RmimP6TfxrCYv61HwzKEDF
+---
+ constitution/part_5_transport_substrate.md | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/constitution/part_5_transport_substrate.md b/constitution/part_5_transport_substrate.md
+index 7ab73dd..2cb9e71 100644
+--- a/constitution/part_5_transport_substrate.md
++++ b/constitution/part_5_transport_substrate.md
+@@ -765,21 +765,21 @@ nonce  = 0x06 ‖ 0x0000 ‖ last u8 ‖ n u64_be
+ aad    = 0x01 ‖ 0x06 ‖ phase u8 ‖ link_id[16] ‖ number u64_be
+ ```
+ 
+-`k_dir(phase)` is the per-frame seal's direction key of the phase the link stream is opened in, and the link stream keeps it to its end. `number` names the link stream: a sender counts the link streams it opens on a link from 0, one count for each direction, never uses a number twice on that link, and counts on across the phase change. `meta` is what the carrier sends ahead of a link stream's bytes, and `m`, at most 65,509 bytes, is the link stream's own opening message. Its bytes are one or more records. A unit is at most 16,384 bytes and may be empty. The last record, and only it, has `last` set, so a link stream that was cut short does not read as a whole one. `n` is not sent: records open in the order they arrive. `number` changes the key and `n` makes the nonce, so no key and nonce pair repeats. The byte `0x06` stands where a frame's lane does and is no lane.
++`k_dir(phase)` is the per-frame seal's direction key of the phase the link stream is opened in, and the link stream keeps it to its end. `number` names the link stream: a sender counts the link streams it opens on a link from 0, one count for each direction, never uses a number twice on that link, and counts on across the phase change. A link stream that is opened again is a new one with a new number. `meta` is what the carrier sends ahead of a link stream's bytes. It is at most 65,535 bytes, and `m`, at most 65,509, is the link stream's own opening message. Its bytes are one or more records, at most 2^32 of them. A unit is at most 16,384 bytes and may be empty. The last record, and only it, has `last` set, so a link stream that was cut short does not read as a whole one. `n` is not sent: records open in the order they arrive. `number` changes the key and `n` makes the nonce, so no key and nonce pair repeats. The byte `0x06` stands where a frame's lane does and is no lane.
+ 
+-**When a link stream may be opened.** A node opens a link stream, and accepts one, only on a link that is attributed, and not while a promotion is under way on it. One that arrives outside those times is refused unread. A sender opens its link streams in phase 1 once it has sent or received the promotion's confirmation.
++**When a link stream may be opened.** An end says that it reads link streams only on a link it holds attributed. A node opens a link stream only on a link it holds attributed itself, and only to an end that has said so on that link. A receiver refuses, unread, a link stream on a link it does not hold attributed, and the link stays open. A sender opens none while a promotion is under way at it, and opens its link streams in phase 1 once it has sent or received the promotion's confirmation.
+ 
+ **The receiver of a link stream.** The receiver reads the sealed meta first:
+ 
+-- a version other than 0x01, a phase of 2 or more, a phase-1 link stream before the promotion, a sealed meta shorter than 26 bytes, or a meta of a held phase that does not open closes the link;
+-- a phase-0 link stream after phase 0 is retired is dropped unopened and counted, and the link stays open. Phase 0 is retired for link streams once a phase-1 meta opens, or when the handshake budget expires;
+-- a meta that opens under a number the receiver has had, or one 16,384 or more behind the highest it has had, is dropped and counted, and the link stays open. A meta that does not open never moves that window. A sender whose link stream was dropped opens it again under a new number;
+-- a record that does not open, a `len` under 16 or over 16,400, or a byte after the last record closes the link;
+-- a link stream that ends with no last record is dropped. Nothing of it counts as received, and the link stays open.
++- a version other than 0x01, a sealed meta shorter than 26 bytes or longer than 65,535, a phase of 2 or more, a phase-1 link stream before the promotion, or a meta of a held phase that does not open closes the link;
++- a phase-0 link stream after phase 0 is retired is dropped unopened and counted, and the link stays open. Phase 0 is retired for link streams when the handshake budget after the promotion expires, and by nothing else: link streams overtake one another, so one of phase 1 says nothing about those of phase 0 still on their way;
++- a meta that opens under a number the receiver has had, or one 16,384 or more behind the highest it has had, is dropped and counted, and the link stays open. That window is shared by both phases, and a meta that does not open never moves it;
++- a record that does not open, a `len` under 16 or over 16,400, a record after 2^32 of them, or a byte after the last record closes the link;
++- a link stream that ends before its last record is dropped, wherever it ends. A part of a record is never opened, nothing of the link stream counts as received, and the link stays open.
+ 
+-**What the link-stream seal does not cover.** The ten clear bytes ahead of the sealed meta, each record's `head`, and what the carrier itself says about a link stream: its own ids, offsets, order of sending, acknowledgements and flow control. A node puts nothing there that a relay must not learn. What a link stream is, and how it ranks beside others, goes in `m`.
++**What the link-stream seal does not cover.** The ten clear bytes ahead of the sealed meta, each record's `head`, and what the carrier itself says about a link stream: its own id for it, offsets, order of sending, acknowledgements, flow control, and its word that a link stream was refused, given up or late. Three rules follow. A node puts nothing in a carrier field that a relay must not learn: what a link stream is, and how it ranks beside others, goes in `m`. A receiver reads what a link stream is from `m` alone, never from the carrier's id of it or from which of the carrier's streams it came on, and an answer names in `m` what it answers. What a link stream carries is safe to receive twice or says in `m` which it is: a sender that believes the carrier's word and opens a link stream again may have delivered it already, and the receiver then holds both.
+ 
+-The known answers of the link-stream seal are the verifier's, published at its tag ([CC 2.6.5](part_2_the_grammar.md#2.6.5)): 6 whole link streams and 38 scripted receiver sequences.
++The known answers of the link-stream seal are the verifier's, published at its tag ([CC 2.6.5](part_2_the_grammar.md#2.6.5)): 6 whole link streams, each end's sender, and 49 scripted receiver sequences.
+ 
+ **E1, in full.** The two-layer rule, in numbered sentences:
+ 
+-- 
+2.43.0
+

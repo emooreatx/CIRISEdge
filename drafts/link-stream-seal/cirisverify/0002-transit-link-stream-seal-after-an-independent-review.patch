@@ -1,0 +1,2342 @@
+From 7e11dc341eeec4f6ef6034383afcfd94ea97dd1b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 06:38:00 +0000
+Subject: [PATCH 2/2] transit: link-stream seal, after an independent review
+
+A fresh read of 751b54c found one bug and several rules that lost honest
+streams or left a choice to the caller.
+
+- The window ran past 2^64 - 1 when the highest number moved up to it
+  from within the window (overflow in debug, no end in release). It now
+  ends; the last number has a test and a known answer.
+- Phase 0 is retired for streams by the handshake budget alone. A
+  phase-1 stream no longer retires it: streams overtake one another, so
+  a phase-0 stream that a phase-1 stream passed was dropped as stale.
+- A stream is opened only on an attributed link and only to an end that
+  said it reads streams there, and a receiver refuses one on a link it
+  does not hold attributed. The rule that refused every stream arriving
+  during a promotion is gone: it dropped streams sent before it.
+- A sealed meta over 65,535 bytes is refused before anything is opened
+  (link_stream_meta_too_long). The version byte is read before the
+  length, as the frame seal does.
+- LinkStreamOpener::end takes the bytes that came after the last whole
+  record: before the last record that is cut short, after it they close
+  the link. A part of a record is never opened.
+- LinkStreamSender owns one end's sending key and the count of its
+  streams, so a node cannot use a number twice or seal in the far end's
+  direction (link_stream_numbers_exhausted at the end of the numbers).
+- Debug of an accepted stream prints the length of its meta, not the
+  bytes.
+- The text says what the carrier's unsealed word about a stream means
+  for a caller: read what a stream is from its own meta alone, and carry
+  only what is safe to receive twice or names itself.
+
+Known answers regenerated: 6 streams, 2 senders, 49 receiver sequences
+(170 steps). New: the window after small and exact advances, each ending
+in a number that must be accepted; the last number; a forged number
+followed by accepted neighbours; a second promotion; another link id;
+one byte of another version; 65,536 and 65,535 bytes; a stream cut
+inside a record; bytes after the last record.
+
+A window that never clears, or clears from h + 2, now fails the unit
+tests and the known answers (checked by making each change once).
+
+Tested: cargo test -p ciris-crypto --features transit (all pass);
+cargo check -p ciris-crypto --no-default-features --features transit;
+cargo doc with -D warnings; cargo clippy --all-targets (no new lint).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RmimP6TfxrCYv61HwzKEDF
+---
+ docs/TRANSIT_HANDSHAKE_V2.md                  |  48 +-
+ src/ciris-crypto/src/transit/link_stream.rs   | 545 +++++++++++++---
+ src/ciris-crypto/tests/stable_surface.rs      |  18 +-
+ .../tests/transit_link_stream_vectors.rs      | 115 +++-
+ .../tests/vectors/transit/README.md           |  53 +-
+ .../tests/vectors/transit/gen_link_stream.py  | 241 +++++++-
+ .../transit/transit_link_stream_v1.json       | 584 +++++++++++++++++-
+ 7 files changed, 1425 insertions(+), 179 deletions(-)
+
+diff --git a/docs/TRANSIT_HANDSHAKE_V2.md b/docs/TRANSIT_HANDSHAKE_V2.md
+index 41a4fa4..6258aa1 100644
+--- a/docs/TRANSIT_HANDSHAKE_V2.md
++++ b/docs/TRANSIT_HANDSHAKE_V2.md
+@@ -262,37 +262,51 @@ aad    = 0x01 ‖ 0x06 ‖ phase u8 ‖ link_id[16] ‖ number u64_be
+ ```
+ 
+ - **`k_dir(phase)`** is the frame seal's: `k_i2r` or `k_r2i` for the stream's direction, of the key phase the stream is opened in. A stream keeps that key to its end, whatever the link's phase becomes.
+-- **`number`** names the stream. A sender counts the streams it opens on a link from 0, one count for each direction, and never uses a number twice on that link. The count goes on across the phase change.
+-- **`meta`** is what a stream carries ahead of its bytes (the carrier's opening message for it). `m` is the stream's own meta and may be empty. Sealing adds 26 bytes; `m` is at most 65,509 bytes, so the sealed meta fits a 16-bit length.
++- **`number`** names the stream. A sender counts the streams it opens on a link from 0, one count for each direction, and never uses a number twice on that link. The count goes on across the phase change. A stream that is opened again, for whatever reason, is a new stream with a new number: a number used twice would repeat every nonce of the stream.
++- **`meta`** is what a stream carries ahead of its bytes (the carrier's opening message for it). `m` is the stream's own meta and may be empty. Sealing adds 26 bytes. A sealed meta is at most 65,535 bytes, so `m` is at most 65,509.
+ - **The bytes of a stream** are one or more records, one after another. A unit is at most 16,384 bytes and may be empty. The last record, and only it, has `last` set, in `head` and in the nonce, so a stream that was cut short does not read as a whole one. A stream of no bytes is one empty last record. A stream has at most 2^32 records.
+ - **`n` is not on the wire.** Records are opened in the order they arrive, the first as 1. The carrier delivers a stream's bytes in order or not at all.
+ - **`0x06`** is the stream lane. It stands in the nonce and the AAD where a frame's lane does, and is no lane of the per-frame seal: a stream has no frame counter and no frame window.
+ - **A (key, nonce) pair never repeats:** `number` changes the key, and within a stream `n` makes each nonce unique. The label keeps `k_s` apart from the per-frame key of the same direction key.
+ - **Cost:** 26 bytes for each stream and 20 for each record.
+ 
+-**When a stream may be opened.** A node opens a stream, and accepts one, only on a link that is attributed (see [Confirmation and authentication](#confirmation-and-authentication)), and not while a promotion is under way on it: at the responder from sending `msg3` until `CTKC'` verifies, at the initiator from reading `msg3` until it has sent `CTKC'`. A stream that arrives outside those times is refused unread, and the link is treated as it is for a frame of a plane it may not carry yet. A sender opens its streams in phase 1 once it has sent or received `CTKC'`; a stream opened before that stays in phase 0 to its end.
++**When a stream may be opened.**
+ 
+-**The receiver** reads a stream's sealed meta first.
++- An end says that it reads streams only on a link it holds attributed (see [Confirmation and authentication](#confirmation-and-authentication)). A node opens a stream only on a link it holds attributed itself, and only to an end that has said so on that link. So no stream is on its way before both ends hold the link attributed.
++- A receiver refuses, unread, a stream on a link it does not hold attributed. The link stays open, as it does for a frame of a plane the link may not carry yet.
++- A sender opens no stream while a promotion is under way at it: at the responder from sending `msg3` until `CTKC'` verifies, at the initiator from reading `msg3` until it has sent `CTKC'`. After that it opens its streams in phase 1. A stream opened before stays in phase 0 to its end.
+ 
+-- A sealed meta shorter than 26 bytes, a version other than 0x01, a phase of 2 or more, a phase-1 stream on a link not promoted, or a meta of a held phase that does not open is a protocol violation and **closes the link**.
+-- **A phase-0 stream after phase 0 is retired** is dropped unopened and counted (`stream_stale_phase`); the link stays open. Phase 0 is retired for streams once a phase-1 stream's meta opens, or after one handshake budget from the promotion, whichever is first. The sender opens the stream again in phase 1 under a new number.
+-- **A meta that opens under a number the receiver has had, or one 16,384 or more behind the highest it has had,** is dropped and counted (`stream_dropped_replay`); the link stays open. The receiver keeps the highest number and which of the 16,384 numbers up to it were had (2 KiB for each direction, held from the first stream on). The window moves only for a meta that opened, so a forged number cannot push real streams out of it. A sender whose stream was dropped this way opens it again under a new number.
+-- The window is there because streams do not arrive in the order they were opened: a stream of low priority waits while later ones pass, and a stream its sender gave up before any of it left never arrives. A stream whose meta arrives after 16,384 later numbers is dropped as above, and its sender opens it again.
+-- **A record** that does not open, a `len` under 16 or over 16,400, or any byte after the last record **closes the link**.
+-- **A stream that ends with no last record** (the carrier reports its end, or its sender or the link gave it up) is dropped: nothing of it counts as received, whatever units were opened, and the link stays open.
++**The receiver** reads a stream's sealed meta first, in this order.
+ 
+-**What the seal does not cover:** the ten clear bytes of the header, each record's `head`, and what the carrier itself says about a stream outside its bytes: its own ids, offsets, order of sending, acknowledgements and flow control. Those are under the carrier's encryption only. An observer of the carrier's traffic learns sizes and times as it does for frames. A node therefore puts nothing in a carrier field that a relay must not learn; what a stream is and how it ranks goes in `m`.
++- A version other than 0x01, a sealed meta shorter than 26 bytes or longer than 65,535, a phase of 2 or more, a phase-1 stream on a link not promoted, or a meta of a held phase that does not open is a protocol violation and **closes the link**. Nothing is opened of a meta over the bound.
++- **A phase-0 stream after phase 0 is retired** is dropped unopened and counted (`stream_stale_phase`); the link stays open. Phase 0 is retired for streams one handshake budget after the promotion, and by nothing else: streams overtake one another, so a phase-1 stream says nothing about the phase-0 streams still on their way. This differs from a lane, where a phase-1 frame retires phase 0.
++- **A meta that opens under a number the receiver has had, or one 16,384 or more behind the highest it has had,** is dropped and counted (`stream_dropped_replay`); the link stays open. The receiver keeps the highest number and which of the 16,384 numbers up to it were had (2 KiB for each direction, held from the first stream on). The window is shared by both phases and moves only for a meta that opened, so a forged number cannot push real streams out of it.
++- The window is there because streams do not arrive in the order they were opened: a stream of low priority waits while later ones pass, and a stream its sender gave up before any of it left never arrives. A stream whose meta arrives after 16,384 later numbers is dropped as above.
++- **A record** that does not open, a `len` under 16 or over 16,400, a record after 2^32 of them, or any byte after the last record **closes the link**.
++- **A stream that ends before its last record** is dropped, wherever it ends: after its meta, between two records or inside one. A part of a record is never opened. Nothing of the stream counts as received, whatever units were opened, and the link stays open.
+ 
+-**Known answers** are in `src/ciris-crypto/tests/vectors/transit/transit_link_stream_v1.json`, generated by `gen_link_stream.py` from this section: pyca AES-GCM, its own HKDF, and a receiver that keeps every number it has had in a plain set. The keys are those of the seal-frame vectors. `tests/transit_link_stream_vectors.rs` seals the file's six whole streams byte for byte through `ciris_crypto::transit::link_stream` and replays its 38 receiver sequences, outcomes, refusal names and counters. They cover:
++**What the seal does not cover, and what follows from it.**
++
++- **Not sealed:** the ten clear bytes of the header, each record's `head`, and what the carrier itself says about a stream outside its bytes: its own id for it, offsets, order of sending, acknowledgements, flow control, and its word that a stream was refused, given up or late. An observer of the carrier's traffic learns sizes and times as it does for frames.
++- **A node puts nothing in a carrier field that a relay must not learn.** What a stream is and how it ranks goes in `m`.
++- **A receiver reads what a stream is from `m` alone,** never from the carrier's id of it or from which of the carrier's streams it came on. Whoever can break the carrier's encryption can move a whole sealed stream from one of the carrier's streams to another, and both still open. An answer names in its `m` what it answers.
++- **What a stream carries is safe to receive twice, or says in `m` which it is.** The carrier's word that a stream was refused or lost is not sealed. A sender that believes it and opens the stream again may have delivered it already, and the receiver then holds both: each is a stream of its own number, and the window refuses neither.
++
++**In the module** (`ciris_crypto::transit::link_stream`): `LinkStreamSender` holds one end's sending key of the newest phase and the count, so a node cannot use a number twice or seal in the far end's direction; `LinkStreamSealer` seals one stream's records; `LinkStreamAcceptor` reads sealed metas, with the phases and the window; `LinkStreamOpener` opens one stream's records and takes its end. `LinkStreamError::closes_link` says which refusals close the link. Neither receiving half remembers a refusal: the caller closes the link and uses them no more.
++
++**Known answers** are in `src/ciris-crypto/tests/vectors/transit/transit_link_stream_v1.json`, generated by `gen_link_stream.py` from this section: pyca AES-GCM, its own HKDF, and a receiver that keeps every number it has had in a plain set. The keys are those of the seal-frame vectors. `tests/transit_link_stream_vectors.rs` seals the file's six whole streams byte for byte, replays each end's sender (the count, the direction, the phase), and replays its 49 receiver sequences: outcomes, refusal names and counters. They cover:
+ 
+ - whole streams in each direction and each phase: empty, one record, a full unit, an empty last record, a meta of 4,096 bytes, the numbers 0, 2^40 and 2^64 − 1;
++- each end's sender: numbers from 0, an over-long meta that spends none, a promotion after which the count goes on in phase 1, a second promotion refused;
+ - streams that arrive out of the order they were opened, with their records interleaved;
+-- the window: a number accepted once; 16,383 behind accepted; 16,384 behind dropped; a jump of several windows; a forged far number that moves nothing;
+-- promotion: phase 0 read until phase 1 is seen, then dropped as stale; retired by the budget; a stream accepted in phase 0 read to its end afterwards; a number had in phase 0 refused in phase 1; a dropped stale stream spending no number;
++- the window: a number accepted once; 16,383 behind accepted; 16,384 behind dropped; the highest moving on by one past a full window, by a few past it, by exactly the window and by several windows, each ending in a number that must still be accepted; the last number, 2^64 − 1, reached from just below; a forged far number, after which the numbers beside the real highest are still accepted;
++- promotion: phase 0 read after a phase-1 stream came; retired by the budget, then dropped as stale whether or not it would open; a stream accepted in phase 0 read to its end afterwards; a number had in phase 0 refused in phase 1; a dropped stale stream spending no number; a second promotion;
+ - phase 1 before promotion, phases 2 and 255, the phase byte flipped either way, and a meta that names one phase and was sealed under the other: each closes;
+-- versions 0 and 2, an empty meta, a header alone, a meta one byte short of its overhead, a changed number, ciphertext or tag, a cut meta, and a stream of the other direction: each closes;
+-- a record with its ciphertext or tag changed, its last mark set or removed on the way, out of order, repeated, or of another stream; a record after the last; lengths of 0, 15, 16,401 and 2^31 − 1; sealed bytes shorter than `head` says: each closes;
+-- a stream cut short after two records, and after its meta alone: dropped, the link stays open.
++- versions 0 and 2, one byte of another version, an empty meta, a header alone, a meta one byte short of its overhead, a meta of 65,536 bytes, a changed number, ciphertext or tag, a cut meta, a stream of the other direction and one of another link id: each closes; 65,535 bytes are read;
++- a record with its ciphertext or tag changed, its last mark set or removed on the way, out of order, repeated, or of another stream; a record after the last; three bytes after the last; lengths of 0, 15, 16,401 and 2^31 − 1; sealed bytes shorter than `head` says: each closes;
++- a stream cut short after two records, after its meta alone, and inside a record: dropped, the link stays open.
++
++The bound of 2^32 records has no known answer: the module's own tests reach it by setting the count.
+ 
+ ## Downgrade
+ 
+diff --git a/src/ciris-crypto/src/transit/link_stream.rs b/src/ciris-crypto/src/transit/link_stream.rs
+index 893cf1b..e39b69a 100644
+--- a/src/ciris-crypto/src/transit/link_stream.rs
++++ b/src/ciris-crypto/src/transit/link_stream.rs
+@@ -40,21 +40,31 @@
+ //! A (key, nonce) pair never repeats: `number` changes the key, and within a
+ //! stream `n` makes each nonce unique.
+ //!
++//! # The sender
++//!
++//! [`LinkStreamSender`] holds one end's sending key of the newest phase and
++//! the count of the streams it has opened, so a node cannot use a number
++//! twice or seal in the far end's direction. A stream opened again, for
++//! whatever reason, is a new stream with a new number.
++//!
+ //! # The receiver
+ //!
+ //! [`LinkStreamAcceptor::accept`] reads a stream's sealed meta:
+ //!
+-//! - a sealed meta shorter than its overhead, a version other than 0x01, a
+-//!   phase of 2 or more, a phase-1 stream on a link not promoted, or a meta
+-//!   that does not open: a [`LinkStreamError`] that closes the link;
++//! - a version other than 0x01, a sealed meta shorter than its overhead or
++//!   over [`LINK_STREAM_SEALED_META_MAX`], a phase of 2 or more, a phase-1
++//!   stream on a link not promoted, or a meta that does not open: a
++//!   [`LinkStreamError`] that closes the link;
+ //! - a phase-0 stream after phase 0 is retired:
+-//!   [`LinkStreamAccept::DroppedStale`], the link stays open;
++//!   [`LinkStreamAccept::DroppedStale`], the link stays open. Phase 0 is
++//!   retired by [`LinkStreamAcceptor::retire_phase0`] alone (the handshake
++//!   budget after a promotion). A phase-1 stream retires nothing, unlike a
++//!   phase-1 frame on a lane: streams overtake one another;
+ //! - a meta that opens under a number this receiver has had, or one
+ //!   [`LINK_STREAM_WINDOW`] or more behind the highest it has had:
+ //!   [`LinkStreamAccept::DroppedReplay`], the link stays open. The window
+ //!   moves only for a meta that opened, so a forged number cannot push real
+-//!   streams out of it. A sender whose stream was dropped opens it again
+-//!   under a new number.
++//!   streams out of it.
+ //!
+ //! A window exists at all because streams do not arrive in the order they
+ //! were opened: a stream of low priority waits while later ones pass, and a
+@@ -62,15 +72,27 @@
+ //!
+ //! [`LinkStreamOpener::open`] reads the records. One that does not open, a
+ //! length outside the bounds, or a record after the last closes the link. A
+-//! stream that ends with no last record ([`LinkStreamOpener::end`]) is
+-//! dropped: nothing of it counts as received, and the link stays open.
++//! stream that ends before its last record opened
++//! ([`LinkStreamOpener::end`]) is dropped, wherever it ends: nothing of it
++//! counts as received, and the link stays open. A part of a record is never
++//! opened.
++//!
++//! Neither receiving half remembers a refusal. The caller closes the link
++//! where [`LinkStreamError::closes_link`] says so and uses them no more.
+ //!
+ //! # What the seal does not cover
+ //!
+ //! The ten clear bytes of the header, each record's `head`, and whatever the
+-//! carrier sends about a stream outside its bytes (its own ids, offsets,
+-//! acknowledgements and flow control). Those are under the carrier's own
+-//! encryption only.
++//! carrier says about a stream outside its bytes: its own id for it,
++//! offsets, acknowledgements, flow control, and its word that a stream was
++//! refused, given up or late. Those are under the carrier's own encryption
++//! only. So a receiver reads what a stream is from its own meta alone, and
++//! what a stream carries is safe to receive twice or says in its own meta
++//! which it is: a sender that believes the carrier's word and opens a stream
++//! again may have delivered it already.
++//!
++//! This module does not know whether a link is attributed. A caller accepts
++//! no stream on a link it does not hold attributed, and opens none there.
+ 
+ use super::{
+     aead, Role, SessionKeys, AEAD_TAG_LEN, LINK_ID_LEN, PHASE_HANDSHAKE, PHASE_PROMOTED,
+@@ -94,8 +116,10 @@ pub const LABEL_LINK_STREAM: &[u8] = b"CIRIS-E1-LINK-STREAM-V1";
+ pub const LINK_STREAM_HEADER_LEN: usize = 1 + 1 + 8;
+ /// What sealing adds to a stream's own meta: the header and a tag.
+ pub const LINK_STREAM_META_OVERHEAD: usize = LINK_STREAM_HEADER_LEN + AEAD_TAG_LEN;
+-/// The longest own meta: its sealed form fits a 16-bit length.
+-pub const LINK_STREAM_META_MAX: usize = 65_535 - LINK_STREAM_META_OVERHEAD;
++/// The longest sealed meta: it fits a 16-bit length.
++pub const LINK_STREAM_SEALED_META_MAX: usize = 65_535;
++/// The longest own meta.
++pub const LINK_STREAM_META_MAX: usize = LINK_STREAM_SEALED_META_MAX - LINK_STREAM_META_OVERHEAD;
+ /// A record's `head`: `u32_be`, the last mark and the sealed length.
+ pub const LINK_STREAM_HEAD_LEN: usize = 4;
+ /// What sealing adds to a unit: the head and a tag.
+@@ -146,15 +170,20 @@ pub enum LinkStreamError {
+     /// The stream ended with no last record.
+     #[error("link stream: cut short")]
+     CutShort,
+-    /// The sender's own meta is over [`LINK_STREAM_META_MAX`].
++    /// A sealed meta over [`LINK_STREAM_SEALED_META_MAX`]; at a sender, an
++    /// own meta over [`LINK_STREAM_META_MAX`].
+     #[error("link stream: meta too long")]
+     MetaTooLong,
+     /// The sender's unit is over [`LINK_STREAM_UNIT_MAX`].
+     #[error("link stream: unit too long")]
+     UnitTooLong,
+-    /// [`LinkStreamAcceptor::promote`] on a link already promoted.
++    /// [`LinkStreamAcceptor::promote`] or [`LinkStreamSender::promote`] on
++    /// a link already promoted.
+     #[error("link stream: link already promoted")]
+     AlreadyPromoted,
++    /// A sender has opened 2^64 streams on one link.
++    #[error("link stream: numbers exhausted")]
++    NumbersExhausted,
+ }
+ 
+ impl LinkStreamError {
+@@ -174,16 +203,21 @@ impl LinkStreamError {
+             Self::MetaTooLong => "link_stream_meta_too_long",
+             Self::UnitTooLong => "link_stream_unit_too_long",
+             Self::AlreadyPromoted => "link_stream_already_promoted",
++            Self::NumbersExhausted => "link_stream_numbers_exhausted",
+         }
+     }
+ 
+-    /// Whether the receiver closes the link. `false` for a stream that was
+-    /// cut short (drop the stream) and for the sender's own mistakes.
++    /// Whether a receiver that got this closes the link. `false` for a stream
++    /// that was cut short (drop the stream) and for what only a sender gets.
++    ///
++    /// Neither [`LinkStreamAcceptor`] nor [`LinkStreamOpener`] remembers a
++    /// refusal: the caller closes the link and uses neither again.
+     #[must_use]
+     pub const fn closes_link(self) -> bool {
+         matches!(
+             self,
+             Self::MetaTruncated
++                | Self::MetaTooLong
+                 | Self::VersionUnsupported
+                 | Self::UnknownPhase
+                 | Self::PhaseBeforePromotion
+@@ -247,13 +281,20 @@ pub struct LinkStreamHeader {
+ /// the meta opens.
+ ///
+ /// # Errors
+-/// [`LinkStreamError::MetaTruncated`], [`LinkStreamError::VersionUnsupported`].
++/// [`LinkStreamError::VersionUnsupported`], [`LinkStreamError::MetaTruncated`],
++/// [`LinkStreamError::MetaTooLong`], in that order. Nothing is allocated or
++/// opened for a sealed meta over [`LINK_STREAM_SEALED_META_MAX`].
+ pub fn link_stream_header(sealed_meta: &[u8]) -> Result<LinkStreamHeader, LinkStreamError> {
++    match sealed_meta.first() {
++        Some(&LINK_STREAM_VERSION) => {},
++        Some(_) => return Err(LinkStreamError::VersionUnsupported),
++        None => return Err(LinkStreamError::MetaTruncated),
++    }
+     if sealed_meta.len() < LINK_STREAM_META_OVERHEAD {
+         return Err(LinkStreamError::MetaTruncated);
+     }
+-    if sealed_meta[0] != LINK_STREAM_VERSION {
+-        return Err(LinkStreamError::VersionUnsupported);
++    if sealed_meta.len() > LINK_STREAM_SEALED_META_MAX {
++        return Err(LinkStreamError::MetaTooLong);
+     }
+     let mut be = [0u8; 8];
+     be.copy_from_slice(&sealed_meta[2..LINK_STREAM_HEADER_LEN]);
+@@ -267,6 +308,7 @@ pub fn link_stream_header(sealed_meta: &[u8]) -> Result<LinkStreamHeader, LinkSt
+ pub struct LinkStreamSealer {
+     key: Zeroizing<[u8; 32]>,
+     aad: [u8; AAD_LEN],
++    number: u64,
+     next: u64,
+     finished: bool,
+ }
+@@ -284,10 +326,12 @@ impl LinkStreamSealer {
+     /// Open stream `number` under `k_dir`, this end's sending key of `phase`,
+     /// and seal its own meta. Returns the sealer and the sealed meta.
+     ///
+-    /// The caller owns the number: one count per link and direction, from 0,
+-    /// never repeated on the link, going on across the phase change. `phase`
+-    /// is written as given and not checked, so the known answers can build
+-    /// what a receiver refuses.
++    /// A node calls [`LinkStreamSender::open`] instead, which owns the count.
++    /// Here the caller owns the number: one count per link and direction,
++    /// from 0, never repeated on the link, going on across the phase change.
++    /// A number used twice under one key repeats every nonce of the stream.
++    /// `phase` is written as given and not checked, so the known answers can
++    /// build what a receiver refuses.
+     ///
+     /// # Errors
+     /// [`LinkStreamError::MetaTooLong`].
+@@ -321,6 +365,7 @@ impl LinkStreamSealer {
+             Self {
+                 key,
+                 aad,
++                number,
+                 next: 1,
+                 finished: false,
+             },
+@@ -369,6 +414,12 @@ impl LinkStreamSealer {
+     pub fn is_finished(&self) -> bool {
+         self.finished
+     }
++
++    /// The stream's number.
++    #[must_use]
++    pub fn number(&self) -> u64 {
++        self.number
++    }
+ }
+ 
+ /// The receiving half of one stream, from [`LinkStreamAcceptor::accept`].
+@@ -409,6 +460,9 @@ impl LinkStreamOpener {
+     /// Open the next record: its `head` and the sealed bytes after it.
+     /// Returns the unit and whether it was the stream's last.
+     ///
++    /// `sealed` is exactly the bytes `head` names. A caller that has fewer
++    /// when the stream ends gives them to [`end`](Self::end) as trailing.
++    ///
+     /// # Errors
+     /// Each closes the link: [`LinkStreamError::AfterLast`],
+     /// [`LinkStreamError::RecordLength`] (also when `sealed` is not as long as
+@@ -443,16 +497,22 @@ impl LinkStreamOpener {
+         Ok((unit, last))
+     }
+ 
+-    /// The carrier says the stream ended. A stream is whole only if its last
+-    /// record opened.
++    /// The carrier says the stream ended, with `trailing` bytes that came
++    /// after the last whole record this opener was given: a part of a `head`,
++    /// or of the sealed bytes a `head` named. A part of a record is never
++    /// passed to [`open`](Self::open).
++    ///
++    /// A stream is whole only if its last record opened and nothing follows.
+     ///
+     /// # Errors
+-    /// [`LinkStreamError::CutShort`]: drop the stream; the link stays open.
+-    pub fn end(&self) -> Result<(), LinkStreamError> {
+-        if self.finished {
+-            Ok(())
+-        } else {
+-            Err(LinkStreamError::CutShort)
++    /// [`LinkStreamError::CutShort`] before the last record: drop the stream,
++    /// the link stays open. [`LinkStreamError::AfterLast`] for bytes after
++    /// it: close the link.
++    pub fn end(&self, trailing: usize) -> Result<(), LinkStreamError> {
++        match (self.finished, trailing) {
++            (true, 0) => Ok(()),
++            (true, _) => Err(LinkStreamError::AfterLast),
++            (false, _) => Err(LinkStreamError::CutShort),
+         }
+     }
+ 
+@@ -520,11 +580,9 @@ impl LinkStreamWindow {
+                     seen.fill(0);
+                 } else {
+                     // The slots of h+1 ..= n held numbers now out of the window.
+-                    let mut k = h + 1;
+-                    while k <= n {
++                    for k in h + 1..=n {
+                         let (w, bit) = Self::slot(k);
+                         seen[w] &= !bit;
+-                        k += 1;
+                     }
+                 }
+                 self.highest = Some(n);
+@@ -540,7 +598,6 @@ impl LinkStreamWindow {
+ 
+ /// What [`LinkStreamAcceptor::accept`] did with a sealed meta the link
+ /// survives.
+-#[derive(Debug)]
+ pub enum LinkStreamAccept {
+     /// The meta opened and the number is new: read the stream.
+     Stream {
+@@ -562,6 +619,142 @@ pub enum LinkStreamAccept {
+     DroppedReplay,
+ }
+ 
++impl core::fmt::Debug for LinkStreamAccept {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        match self {
++            Self::Stream {
++                number,
++                phase,
++                meta,
++                ..
++            } => f
++                .debug_struct("Stream")
++                .field("number", number)
++                .field("phase", phase)
++                .field("meta_len", &meta.len())
++                .finish_non_exhaustive(),
++            Self::DroppedStale => f.write_str("DroppedStale"),
++            Self::DroppedReplay => f.write_str("DroppedReplay"),
++        }
++    }
++}
++
++/// The sending half of one link's stream seal: this end's direction key of
++/// the newest phase, and the count of the streams it has opened.
++///
++/// A node opens every stream through this, so that no number is used twice
++/// on a link and every stream is sealed in this end's own direction.
++/// [`LinkStreamSealer::open`] takes any key, phase and number, for the known
++/// answers.
++pub struct LinkStreamSender {
++    role: Role,
++    link_id: [u8; LINK_ID_LEN],
++    k_dir: Zeroizing<[u8; SESSION_KEY_LEN]>,
++    phase: u8,
++    next: Option<u64>,
++}
++
++impl core::fmt::Debug for LinkStreamSender {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        f.debug_struct("LinkStreamSender")
++            .field("role", &self.role)
++            .field("phase", &self.phase)
++            .field("next", &self.next)
++            .finish_non_exhaustive()
++    }
++}
++
++impl LinkStreamSender {
++    /// The sender of `role` on `link_id`, in phase 0 with the `msg2` keys. It
++    /// seals in its own direction: `k_i2r` at the initiator, `k_r2i` at the
++    /// responder.
++    #[must_use]
++    pub fn new(
++        role: Role,
++        k_i2r: &[u8; SESSION_KEY_LEN],
++        k_r2i: &[u8; SESSION_KEY_LEN],
++        link_id: &[u8; LINK_ID_LEN],
++    ) -> Self {
++        Self {
++            role,
++            link_id: *link_id,
++            k_dir: Zeroizing::new(*Self::pick(role, k_i2r, k_r2i)),
++            phase: PHASE_HANDSHAKE,
++            next: Some(0),
++        }
++    }
++
++    /// [`new`](Self::new) from the handshake's [`SessionKeys`].
++    #[must_use]
++    pub fn from_session_keys(role: Role, keys: &SessionKeys, link_id: &[u8; LINK_ID_LEN]) -> Self {
++        Self::new(role, keys.k_i2r(), keys.k_r2i(), link_id)
++    }
++
++    fn pick<'k>(
++        role: Role,
++        k_i2r: &'k [u8; SESSION_KEY_LEN],
++        k_r2i: &'k [u8; SESSION_KEY_LEN],
++    ) -> &'k [u8; SESSION_KEY_LEN] {
++        match role {
++            Role::Initiator => k_i2r,
++            Role::Responder => k_r2i,
++        }
++    }
++
++    /// Open every later stream in phase 1, under the promotion keys
++    /// `k_i2r'` / `k_r2i'`. The count goes on. Phase 0's key is dropped: a
++    /// stream already open keeps its own.
++    ///
++    /// # Errors
++    /// [`LinkStreamError::AlreadyPromoted`]: a link is promoted at most once.
++    pub fn promote(
++        &mut self,
++        k_i2r_prime: &[u8; SESSION_KEY_LEN],
++        k_r2i_prime: &[u8; SESSION_KEY_LEN],
++    ) -> Result<(), LinkStreamError> {
++        if self.phase != PHASE_HANDSHAKE {
++            return Err(LinkStreamError::AlreadyPromoted);
++        }
++        self.k_dir = Zeroizing::new(*Self::pick(self.role, k_i2r_prime, k_r2i_prime));
++        self.phase = PHASE_PROMOTED;
++        Ok(())
++    }
++
++    /// [`promote`](Self::promote) from the promotion's [`SessionKeys`].
++    ///
++    /// # Errors
++    /// As [`promote`](Self::promote).
++    pub fn promote_session_keys(&mut self, keys: &SessionKeys) -> Result<(), LinkStreamError> {
++        self.promote(keys.k_i2r(), keys.k_r2i())
++    }
++
++    /// The phase the next stream is opened in.
++    #[must_use]
++    pub fn phase(&self) -> u8 {
++        self.phase
++    }
++
++    /// The number the next stream gets, `None` once every number is spent.
++    #[must_use]
++    pub fn next_number(&self) -> Option<u64> {
++        self.next
++    }
++
++    /// Open the next stream and seal its own meta. Returns the stream's
++    /// sealer and the sealed meta. A stream opened again, for whatever
++    /// reason, is a new stream with a new number.
++    ///
++    /// # Errors
++    /// [`LinkStreamError::MetaTooLong`], which spends no number, and
++    /// [`LinkStreamError::NumbersExhausted`].
++    pub fn open(&mut self, meta: &[u8]) -> Result<(LinkStreamSealer, Vec<u8>), LinkStreamError> {
++        let number = self.next.ok_or(LinkStreamError::NumbersExhausted)?;
++        let opened = LinkStreamSealer::open(&self.k_dir, &self.link_id, self.phase, number, meta)?;
++        self.next = number.checked_add(1);
++        Ok(opened)
++    }
++}
++
+ /// The receiving half of one link's stream seal: the peer's direction key of
+ /// each phase held, and the numbers had.
+ ///
+@@ -629,8 +822,9 @@ impl LinkStreamAcceptor {
+     }
+ 
+     /// Install phase 1 from the promotion keys `k_i2r'` / `k_r2i'`. Phase 0
+-    /// stays held until a phase-1 stream is accepted, or until
+-    /// [`retire_phase0`](Self::retire_phase0).
++    /// stays held until [`retire_phase0`](Self::retire_phase0): streams
++    /// overtake one another, so a phase-1 stream says nothing about the
++    /// phase-0 streams still on their way.
+     ///
+     /// # Errors
+     /// [`LinkStreamError::AlreadyPromoted`]: a link is promoted at most once.
+@@ -726,9 +920,6 @@ impl LinkStreamAcceptor {
+                 },
+             )
+             .map_err(|_| LinkStreamError::OpenFailed)?;
+-        if phase == PHASE_PROMOTED {
+-            self.phase0 = None;
+-        }
+         if !self.window.accept(number) {
+             self.replays += 1;
+             return Ok(LinkStreamAccept::DroppedReplay);
+@@ -797,7 +988,8 @@ mod tests {
+             assert_eq!(was_last, last);
+         }
+         assert!(tx.is_finished() && rx.is_finished());
+-        assert_eq!(rx.end(), Ok(()));
++        assert_eq!(rx.end(0), Ok(()));
++        assert_eq!(rx.end(1), Err(LinkStreamError::AfterLast));
+         assert_eq!(tx.seal(b"more", false), Err(LinkStreamError::AfterLast));
+     }
+ 
+@@ -885,11 +1077,13 @@ mod tests {
+         let (_, mut rx) = stream(&mut acc, &sealed_meta);
+         let (head, sealed) = split(&body);
+         rx.open(head, sealed).unwrap();
+-        assert_eq!(rx.end(), Err(LinkStreamError::CutShort));
++        assert_eq!(rx.end(0), Err(LinkStreamError::CutShort));
++        // A part of the next record at the end is cut short too.
++        assert_eq!(rx.end(3), Err(LinkStreamError::CutShort));
+         assert!(!LinkStreamError::CutShort.closes_link());
+         let (head, sealed) = split(&end);
+         assert_eq!(rx.open(head, sealed).unwrap(), (Vec::new(), true));
+-        assert_eq!(rx.end(), Ok(()));
++        assert_eq!(rx.end(0), Ok(()));
+         assert_eq!(rx.open(head, sealed), Err(LinkStreamError::AfterLast));
+     }
+ 
+@@ -981,41 +1175,125 @@ mod tests {
+         assert!(is_stream(acc.accept(&meta(14)).unwrap()));
+     }
+ 
+-    #[test]
+-    fn the_window_agrees_with_a_plain_set() {
+-        // A deterministic walk of jumps forward and back, checked against a
+-        // model that keeps every number.
+-        let mut w = LinkStreamWindow::new();
+-        let mut had = alloc::collections::BTreeSet::new();
+-        let mut highest: Option<u64> = None;
+-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+-        let mut at: u64 = 1 << 20;
+-        for _ in 0..200_000 {
+-            x ^= x << 13;
+-            x ^= x >> 7;
+-            x ^= x << 17;
+-            let n = match x % 16 {
+-                0 => at + LINK_STREAM_WINDOW + x % 5,
+-                1..=5 => at + x % 40,
+-                6 => at.saturating_sub(LINK_STREAM_WINDOW - 1 + x % 3),
+-                _ => at.saturating_sub(x % 20_000),
+-            };
+-            let expect = match highest {
++    /// The plain rule the ring of bits must equal.
++    struct PlainSet {
++        had: alloc::collections::BTreeSet<u64>,
++        highest: Option<u64>,
++    }
++
++    impl PlainSet {
++        fn new() -> Self {
++            Self {
++                had: alloc::collections::BTreeSet::new(),
++                highest: None,
++            }
++        }
++
++        fn accept(&mut self, n: u64) -> bool {
++            let fresh = match self.highest {
+                 None => true,
+                 Some(h) if n > h => true,
+-                Some(h) => h - n < LINK_STREAM_WINDOW && !had.contains(&n),
++                Some(h) => h - n < LINK_STREAM_WINDOW && !self.had.contains(&n),
+             };
+-            assert_eq!(w.is_new(n), expect, "is_new {n} at {highest:?}");
+-            assert_eq!(w.accept(n), expect, "accept {n} at {highest:?}");
+-            if expect {
+-                had.insert(n);
+-                if highest.is_none_or(|h| n > h) {
+-                    highest = Some(n);
+-                    at = n;
++            if fresh {
++                self.had.insert(n);
++                if self.highest.is_none_or(|h| n > h) {
++                    self.highest = Some(n);
+                 }
+             }
++            fresh
++        }
++    }
++
++    /// Walks of small steps forward and back with a rare jump, from several
++    /// bases, against a model that keeps every number. A ring that clears
++    /// too little or too much on a small advance disagrees within a few
++    /// thousand steps: slots are reused long before a jump wipes them.
++    #[test]
++    fn the_window_agrees_with_a_plain_set() {
++        const W: u64 = LINK_STREAM_WINDOW;
++        for (seed, base) in [
++            (0x9e37_79b9_7f4a_7c15_u64, 0u64),
++            (0x2545_f491_4f6c_dd1d, 1 << 33),
++            (0xd6e8_feb8_6659_fd93, u64::MAX - 3 * W),
++        ] {
++            let mut w = LinkStreamWindow::new();
++            let mut model = PlainSet::new();
++            let mut x = seed;
++            let mut at = base;
++            let mut accepted = 0u32;
++            for _ in 0..120_000 {
++                x ^= x << 13;
++                x ^= x >> 7;
++                x ^= x << 17;
++                let n = match x % 4096 {
++                    0 => at.saturating_add(W + x % 5),
++                    1..=1500 => at.saturating_add(1 + x % 300),
++                    1501..=1700 => at.saturating_sub(W - 2 + x % 5),
++                    _ => at.saturating_sub((x >> 12) % W),
++                };
++                let expect = model.accept(n);
++                assert_eq!(w.is_new(n), expect, "is_new {n} at {at}");
++                assert_eq!(w.accept(n), expect, "accept {n} at {at}");
++                assert!(!w.is_new(n), "{n} is had now, or too far behind");
++                accepted += u32::from(expect);
++                at = model.highest.unwrap_or(at);
++            }
++            assert!(accepted > 10_000, "{accepted}");
++        }
++    }
++
++    /// The four ways to clear the ring wrongly, each caught by a number that
++    /// must still be accepted.
++    #[test]
++    fn an_advance_clears_exactly_the_numbers_that_left_the_window() {
++        const W: u64 = LINK_STREAM_WINDOW;
++        // 10 leaves the window; 10 + W lands in 10's slot and was never had.
++        let mut w = LinkStreamWindow::new();
++        for n in [10, 10 + W + 5] {
++            assert!(w.accept(n));
++        }
++        assert!(w.accept(10 + W), "a slot not cleared on a small advance");
++        // The same slot, reached by an advance of one: h + 1 must be cleared.
++        let mut w = LinkStreamWindow::new();
++        for n in [10, 10 + W - 1, 10 + W + 1] {
++            assert!(w.accept(n));
++        }
++        assert!(w.accept(10 + W), "the first slot past the old highest");
++        // An advance of exactly the window wipes everything but the new top.
++        let mut w = LinkStreamWindow::new();
++        for n in [10, 11, 11 + W] {
++            assert!(w.accept(n));
++        }
++        assert!(w.accept(12), "one less than the window behind");
++        assert!(!w.accept(12) && !w.accept(11 + W) && !w.accept(11) && !w.accept(10));
++        // What stays in the window is not forgotten by an advance.
++        let mut w = LinkStreamWindow::new();
++        for n in [W, W + 7, 2 * W - 1] {
++            assert!(w.accept(n));
++        }
++        assert!(!w.accept(W) && !w.accept(W + 7) && w.accept(W + 6));
++    }
++
++    /// The top of the numbers: an advance to 2^64 − 1 from just below ends.
++    #[test]
++    fn the_window_reaches_the_last_number() {
++        let mut w = LinkStreamWindow::new();
++        assert!(w.accept(u64::MAX - 2));
++        assert!(w.accept(u64::MAX));
++        assert!(w.accept(u64::MAX - 1));
++        assert!(!w.accept(u64::MAX) && !w.accept(u64::MAX - 1) && !w.accept(u64::MAX - 2));
++        assert!(w.accept(u64::MAX - LINK_STREAM_WINDOW + 1));
++        assert!(!w.accept(u64::MAX - LINK_STREAM_WINDOW));
++
++        let mut acc = responder();
++        for n in [u64::MAX - 1, u64::MAX] {
++            let (_, m) = LinkStreamSealer::open(&K_I2R, &LINK, PHASE_HANDSHAKE, n, b"").unwrap();
++            assert!(matches!(
++                acc.accept(&m).unwrap(),
++                LinkStreamAccept::Stream { .. }
++            ));
+         }
+-        assert!(had.len() > 1000);
+     }
+ 
+     #[test]
+@@ -1045,21 +1323,30 @@ mod tests {
+             acc.promote(&K_I2R_1, &K_R2I_1),
+             Err(LinkStreamError::AlreadyPromoted)
+         );
+-        // Phase 0 is held until phase 1 is seen.
+-        assert!(matches!(
+-            acc.accept(&p0(1)).unwrap(),
+-            LinkStreamAccept::Stream { phase: 0, .. }
+-        ));
+         assert!(matches!(
+             acc.accept(&p1(2)).unwrap(),
+             LinkStreamAccept::Stream { phase: 1, .. }
+         ));
++        // Streams overtake one another: a phase-1 stream retires nothing.
++        assert!(acc.holds_phase0());
++        assert!(matches!(
++            acc.accept(&p0(1)).unwrap(),
++            LinkStreamAccept::Stream { phase: 0, .. }
++        ));
++        acc.retire_phase0();
+         assert!(!acc.holds_phase0());
+         assert!(matches!(
+             acc.accept(&p0(3)).unwrap(),
+             LinkStreamAccept::DroppedStale
+         ));
+-        assert_eq!(acc.stream_stale_phase(), 1);
++        // Stale is read from the clear header alone: any bytes after it.
++        let mut junk = p0(9);
++        junk[20] ^= 0xff;
++        assert!(matches!(
++            acc.accept(&junk).unwrap(),
++            LinkStreamAccept::DroppedStale
++        ));
++        assert_eq!(acc.stream_stale_phase(), 2);
+         // The number is not spent by a stream that was dropped unopened.
+         assert!(matches!(
+             acc.accept(&p1(3)).unwrap(),
+@@ -1084,10 +1371,110 @@ mod tests {
+             acc.accept(&bad).unwrap_err(),
+             LinkStreamError::VersionUnsupported
+         );
++        // The version is read first, so another version is named whatever
++        // its length.
++        assert_eq!(
++            acc.accept(&[2]).unwrap_err(),
++            LinkStreamError::VersionUnsupported
++        );
++        assert_eq!(acc.accept(&[]).unwrap_err(), LinkStreamError::MetaTruncated);
+         assert_eq!(
+             acc.accept(&p1(4)[..25]).unwrap_err(),
+             LinkStreamError::MetaTruncated
+         );
++        // Over the bound nothing is opened: these bytes are no sealed meta.
++        let mut long = vec![0u8; LINK_STREAM_SEALED_META_MAX + 1];
++        long[0] = LINK_STREAM_VERSION;
++        assert_eq!(acc.accept(&long).unwrap_err(), LinkStreamError::MetaTooLong);
++        assert!(LinkStreamError::MetaTooLong.closes_link());
++    }
++
++    #[test]
++    fn a_sender_counts_its_streams_and_seals_in_its_own_direction() {
++        let mut tx = LinkStreamSender::new(Role::Initiator, &K_I2R, &K_R2I, &LINK);
++        let mut acc = responder();
++        for expect in 0..3u64 {
++            assert_eq!(tx.next_number(), Some(expect));
++            let (sealer, m) = tx.open(b"m").unwrap();
++            assert_eq!(sealer.number(), expect);
++            assert!(matches!(
++                acc.accept(&m).unwrap(),
++                LinkStreamAccept::Stream { number, phase: 0, .. } if number == expect
++            ));
++        }
++        // A meta too long spends no number.
++        assert_eq!(
++            tx.open(&vec![0; LINK_STREAM_META_MAX + 1]).unwrap_err(),
++            LinkStreamError::MetaTooLong
++        );
++        assert_eq!(tx.next_number(), Some(3));
++
++        tx.promote(&K_I2R_1, &K_R2I_1).unwrap();
++        assert_eq!(
++            tx.promote(&K_I2R_1, &K_R2I_1),
++            Err(LinkStreamError::AlreadyPromoted)
++        );
++        acc.promote(&K_I2R_1, &K_R2I_1).unwrap();
++        let (sealer, m) = tx.open(b"").unwrap();
++        assert_eq!((tx.phase(), sealer.number()), (1, 3), "the count goes on");
++        assert!(matches!(
++            acc.accept(&m).unwrap(),
++            LinkStreamAccept::Stream {
++                number: 3,
++                phase: 1,
++                ..
++            }
++        ));
++
++        // The responder seals in the other direction: the initiator reads
++        // it, the responder's own receiver does not.
++        let mut back = LinkStreamSender::new(Role::Responder, &K_I2R, &K_R2I, &LINK);
++        let (_, m) = back.open(b"").unwrap();
++        let mut at_initiator = LinkStreamAcceptor::new(Role::Initiator, &K_I2R, &K_R2I, &LINK);
++        assert!(matches!(
++            at_initiator.accept(&m).unwrap(),
++            LinkStreamAccept::Stream { number: 0, .. }
++        ));
++        assert_eq!(
++            responder().accept(&m).unwrap_err(),
++            LinkStreamError::OpenFailed
++        );
++
++        // The last number is used once, and none after it.
++        tx.next = Some(u64::MAX);
++        assert_eq!(tx.open(b"").unwrap().0.number(), u64::MAX);
++        assert_eq!(tx.open(b"").unwrap_err(), LinkStreamError::NumbersExhausted);
++    }
++
++    #[test]
++    fn a_stream_carries_two_to_the_thirty_two_records_and_no_more() {
++        let (mut tx, m) = LinkStreamSealer::open(&K_I2R, &LINK, PHASE_HANDSHAKE, 0, b"").unwrap();
++        let mut acc = responder();
++        let (_, mut rx) = stream(&mut acc, &m);
++        tx.next = LINK_STREAM_RECORDS_MAX;
++        rx.next = LINK_STREAM_RECORDS_MAX;
++        let record = tx.seal(b"the last a stream may carry", false).unwrap();
++        let (head, sealed) = split(&record);
++        rx.open(head, sealed).unwrap();
++        assert_eq!(tx.seal(b"", true), Err(LinkStreamError::RecordsExhausted));
++        assert_eq!(
++            rx.open(head, sealed),
++            Err(LinkStreamError::RecordsExhausted)
++        );
++        assert!(LinkStreamError::RecordsExhausted.closes_link());
++    }
++
++    #[test]
++    fn debug_shows_no_key_and_no_opened_byte() {
++        let (tx, m) = LinkStreamSealer::open(&K_I2R, &LINK, PHASE_HANDSHAKE, 0, b"zzzz").unwrap();
++        let mut acc = responder();
++        let got = acc.accept(&m).unwrap();
++        let sender = LinkStreamSender::new(Role::Initiator, &K_I2R, &K_R2I, &LINK);
++        let text = alloc::format!("{got:?} {tx:?} {acc:?} {sender:?}");
++        assert!(text.contains("meta_len: 4"), "{text}");
++        for secret in ["zzzz", "122, 122", "[1, 1", "[2, 2", "7a7a"] {
++            assert!(!text.contains(secret), "{secret} in {text}");
++        }
+     }
+ 
+     #[test]
+diff --git a/src/ciris-crypto/tests/stable_surface.rs b/src/ciris-crypto/tests/stable_surface.rs
+index 1f7ea96..ba97573 100644
+--- a/src/ciris-crypto/tests/stable_surface.rs
++++ b/src/ciris-crypto/tests/stable_surface.rs
+@@ -5,7 +5,7 @@
+ 
+ use ciris_crypto::transit::link_stream::{
+     LinkStreamAccept, LinkStreamAcceptor, LinkStreamError, LinkStreamOpener, LinkStreamSealer,
+-    LINK_STREAM_HEAD_LEN, LINK_STREAM_META_MAX, LINK_STREAM_META_OVERHEAD,
++    LinkStreamSender, LINK_STREAM_HEAD_LEN, LINK_STREAM_META_MAX, LINK_STREAM_META_OVERHEAD,
+     LINK_STREAM_RECORD_OVERHEAD, LINK_STREAM_UNIT_MAX, LINK_STREAM_WINDOW,
+ };
+ use ciris_crypto::transit::{
+@@ -59,7 +59,21 @@ fn link_stream_surface_signatures() {
+         [u8; LINK_STREAM_HEAD_LEN],
+         &[u8],
+     ) -> Result<(Vec<u8>, bool), LinkStreamError> = LinkStreamOpener::open;
+-    let _: fn(&LinkStreamOpener) -> Result<(), LinkStreamError> = LinkStreamOpener::end;
++    let _: fn(&LinkStreamOpener, usize) -> Result<(), LinkStreamError> = LinkStreamOpener::end;
++    let _: fn(
++        Role,
++        &[u8; SESSION_KEY_LEN],
++        &[u8; SESSION_KEY_LEN],
++        &[u8; LINK_ID_LEN],
++    ) -> LinkStreamSender = LinkStreamSender::new;
++    let _: fn(Role, &SessionKeys, &[u8; LINK_ID_LEN]) -> LinkStreamSender =
++        LinkStreamSender::from_session_keys;
++    let _: fn(
++        &mut LinkStreamSender,
++        &[u8; SESSION_KEY_LEN],
++        &[u8; SESSION_KEY_LEN],
++    ) -> Result<(), LinkStreamError> = LinkStreamSender::promote;
++    let _: fn(&mut LinkStreamSender, &[u8]) -> Sealed = LinkStreamSender::open;
+     let _: fn(LinkStreamError) -> bool = LinkStreamError::closes_link;
+     let _: fn(LinkStreamError) -> &'static str = LinkStreamError::code;
+     let _: [usize; 4] = [
+diff --git a/src/ciris-crypto/tests/transit_link_stream_vectors.rs b/src/ciris-crypto/tests/transit_link_stream_vectors.rs
+index 0dbc8cc..f931b3e 100644
+--- a/src/ciris-crypto/tests/transit_link_stream_vectors.rs
++++ b/src/ciris-crypto/tests/transit_link_stream_vectors.rs
+@@ -16,8 +16,8 @@ use std::collections::HashMap;
+ 
+ use ciris_crypto::transit::link_stream::{
+     link_stream_key, LinkStreamAccept, LinkStreamAcceptor, LinkStreamError, LinkStreamOpener,
+-    LinkStreamSealer, LINK_STREAM_META_MAX, LINK_STREAM_RECORDS_MAX, LINK_STREAM_UNIT_MAX,
+-    LINK_STREAM_WINDOW,
++    LinkStreamSealer, LinkStreamSender, LINK_STREAM_META_MAX, LINK_STREAM_RECORDS_MAX,
++    LINK_STREAM_SEALED_META_MAX, LINK_STREAM_UNIT_MAX, LINK_STREAM_WINDOW,
+ };
+ use ciris_crypto::transit::Role;
+ use serde_json::Value;
+@@ -84,6 +84,7 @@ fn limits_are_the_modules() {
+     let l = &json(STREAM)["limits"];
+     assert_eq!(u(&l["unit_max"]), LINK_STREAM_UNIT_MAX as u64);
+     assert_eq!(u(&l["meta_max"]), LINK_STREAM_META_MAX as u64);
++    assert_eq!(u(&l["sealed_meta_max"]), LINK_STREAM_SEALED_META_MAX as u64);
+     assert_eq!(u(&l["window"]), LINK_STREAM_WINDOW);
+     assert_eq!(u(&l["records_max"]), LINK_STREAM_RECORDS_MAX);
+ }
+@@ -128,7 +129,17 @@ fn streams_seal_byte_for_byte() {
+     }
+ }
+ 
+-fn run(k: &Keys, seq: &Value) {
++/// A step's sealed meta: its hex, then as many zero bytes as it counts.
++fn sealed_meta_of(step: &Value) -> Vec<u8> {
++    let mut bytes = h(&step["sealed_meta"]);
++    if let Some(zeros) = step.get("then_zeros") {
++        bytes.resize(bytes.len() + usize::try_from(u(zeros)).unwrap(), 0);
++    }
++    bytes
++}
++
++/// Runs one sequence. Returns whether a refusal in it closes the link.
++fn run(k: &Keys, seq: &Value) -> bool {
+     let name = seq["name"].as_str().unwrap();
+     let (role, direction) = match seq["receiver"].as_str().unwrap() {
+         "responder" => (Role::Responder, "i2r"),
+@@ -136,23 +147,25 @@ fn run(k: &Keys, seq: &Value) {
+         other => panic!("unknown receiver {other}"),
+     };
+     let _ = direction;
++    let mut closed = false;
+     let mut acc = LinkStreamAcceptor::new(role, &k.k[0][0], &k.k[0][1], &k.link_id);
+     let mut open: HashMap<String, LinkStreamOpener> = HashMap::new();
+     let steps = seq["steps"].as_array().unwrap();
+     for (i, step) in steps.iter().enumerate() {
+         let at = format!("{name} step {i}");
+         let expect = step["expect"].as_str().unwrap_or("");
+-        let refusal = |e: LinkStreamError| {
++        let mut refusal = |e: LinkStreamError| {
+             assert_eq!(expect, "error", "{at}: refused with {}", e.code());
+             assert_eq!(e.code(), step["code"].as_str().unwrap(), "{at}");
+-            if e.closes_link() {
+-                assert_eq!(i, steps.len() - 1, "{at}: the link closed mid-sequence");
+-            }
++            closed |= e.closes_link();
+         };
+         match step["op"].as_str().unwrap() {
+-            "promote" => acc.promote(&k.k[1][0], &k.k[1][1]).expect("promotes once"),
++            "promote" => match acc.promote(&k.k[1][0], &k.k[1][1]) {
++                Ok(()) => assert_eq!(expect, "", "{at}"),
++                Err(e) => refusal(e),
++            },
+             "retire_phase0" => acc.retire_phase0(),
+-            "accept" => match acc.accept(&h(&step["sealed_meta"])) {
++            "accept" => match acc.accept(&sealed_meta_of(step)) {
+                 Ok(LinkStreamAccept::Stream {
+                     number,
+                     phase,
+@@ -187,7 +200,7 @@ fn run(k: &Keys, seq: &Value) {
+             },
+             "end" => {
+                 let rx = open.get(step["id"].as_str().unwrap()).expect("stream id");
+-                match rx.end() {
++                match rx.end(usize::try_from(u(&step["trailing"])).unwrap()) {
+                     Ok(()) => assert_eq!(expect, "whole", "{at}"),
+                     Err(e) => refusal(e),
+                 }
+@@ -205,6 +218,7 @@ fn run(k: &Keys, seq: &Value) {
+         u(&seq["stream_dropped_replay"]),
+         "{name}: replays"
+     );
++    closed
+ }
+ 
+ #[test]
+@@ -212,17 +226,86 @@ fn sequences_replay() {
+     let d = json(STREAM);
+     let k = keys(&d);
+     let seqs = d["sequences"].as_array().unwrap();
+-    assert_eq!(seqs.len(), 38);
+-    let mut steps = 0;
++    assert_eq!(seqs.len(), 49);
++    let (mut steps, mut closing) = (0, 0);
+     for seq in seqs {
+-        run(&k, seq);
++        closing += usize::from(run(&k, seq));
+         steps += seq["steps"].as_array().unwrap().len();
+     }
+-    assert_eq!(steps, 132);
++    assert_eq!(steps, 170);
++    assert_eq!(closing, 35, "sequences in which the link is closed");
++}
++
++/// Each end's sender seals in its own direction and newest phase and counts
++/// its streams itself: every sealed meta and record byte for byte, and a
++/// receiver of the other role reads each.
++#[test]
++fn senders_replay() {
++    let d = json(STREAM);
++    let k = keys(&d);
++    let senders = d["senders"].as_array().unwrap();
++    assert_eq!(senders.len(), 2);
++    for sender in senders {
++        let (role, far) = match sender["role"].as_str().unwrap() {
++            "initiator" => (Role::Initiator, Role::Responder),
++            "responder" => (Role::Responder, Role::Initiator),
++            other => panic!("unknown role {other}"),
++        };
++        let mut tx = LinkStreamSender::new(role, &k.k[0][0], &k.k[0][1], &k.link_id);
++        let mut rx = LinkStreamAcceptor::new(far, &k.k[0][0], &k.k[0][1], &k.link_id);
++        for step in sender["steps"].as_array().unwrap() {
++            let fails = step.get("expect").is_some_and(|e| e == "error");
++            match step["op"].as_str().unwrap() {
++                "promote" if fails => {
++                    let e = tx.promote(&k.k[1][0], &k.k[1][1]).unwrap_err();
++                    assert_eq!(e.code(), step["code"].as_str().unwrap());
++                },
++                "promote" => {
++                    tx.promote(&k.k[1][0], &k.k[1][1]).expect("promotes");
++                    rx.promote(&k.k[1][0], &k.k[1][1]).expect("promotes");
++                },
++                "open" if fails => {
++                    let meta = vec![0; usize::try_from(u(&step["meta_len"])).unwrap()];
++                    let before = tx.next_number();
++                    assert_eq!(
++                        tx.open(&meta).unwrap_err().code(),
++                        step["code"].as_str().unwrap()
++                    );
++                    assert_eq!(tx.next_number(), before, "a refused open spends no number");
++                },
++                "open" => {
++                    let (mut sealer, sealed_meta) = tx.open(&h(&step["meta"])).expect("opens");
++                    assert_eq!(sealer.number(), u(&step["number"]));
++                    assert_eq!(u64::from(tx.phase()), u(&step["phase"]));
++                    assert_eq!(sealed_meta, h(&step["sealed_meta"]));
++                    let record = h(&step["record"]);
++                    let LinkStreamAccept::Stream {
++                        number,
++                        meta,
++                        mut opener,
++                        ..
++                    } = rx.accept(&sealed_meta).expect("the far end reads it")
++                    else {
++                        panic!("not a stream");
++                    };
++                    assert_eq!(number, u(&step["number"]));
++                    assert_eq!(meta, h(&step["meta"]));
++                    let (unit, last) = opener
++                        .open(record[..4].try_into().unwrap(), &record[4..])
++                        .expect("its record opens");
++                    assert!(last);
++                    assert_eq!(sealer.seal(&unit, true).expect("seals"), record);
++                },
++                other => panic!("unknown op {other}"),
++            }
++        }
++    }
+ }
+ 
+ /// Every refusal name the module can give a receiver appears in the file, so
+-/// a new one cannot be added without a known answer.
++/// a new one cannot be added without a known answer. The one left out is
++/// `link_stream_records_exhausted`: it takes 2^32 records to reach, and the
++/// module's own tests reach it by setting the count.
+ #[test]
+ fn every_receiver_refusal_has_a_known_answer() {
+     let d = json(STREAM);
+@@ -236,6 +319,8 @@ fn every_receiver_refusal_has_a_known_answer() {
+     }
+     for e in [
+         LinkStreamError::MetaTruncated,
++        LinkStreamError::MetaTooLong,
++        LinkStreamError::AlreadyPromoted,
+         LinkStreamError::VersionUnsupported,
+         LinkStreamError::UnknownPhase,
+         LinkStreamError::PhaseBeforePromotion,
+diff --git a/src/ciris-crypto/tests/vectors/transit/README.md b/src/ciris-crypto/tests/vectors/transit/README.md
+index 90ac962..3af44a3 100644
+--- a/src/ciris-crypto/tests/vectors/transit/README.md
++++ b/src/ciris-crypto/tests/vectors/transit/README.md
+@@ -172,28 +172,41 @@ its promotion's. The Rust test checks the two files agree.
+ - `streams` (6): whole streams with their own meta, units and every sealed
+   byte. `tests/transit_link_stream_vectors.rs` seals each through
+   `LinkStreamSealer` and compares byte for byte.
+-- `sequences` (38): one receiver each (`responder` reads `k_i2r` streams,
+-  `initiator` reads `k_r2i` streams), starting at phase 0. Operations, in
+-  order: `accept` (a sealed meta; an accepted stream gets an `id`), `record`
+-  (a stream's `id`, a `head` and the sealed bytes after it), `end` (the
+-  carrier says the stream ended), `promote` and `retire_phase0`. Outcomes are
++- `senders` (2): the initiator's and the responder's sending half. Operations,
++  in order: `open` (an own meta; the step records the number and phase the
++  sender gave it, the sealed meta, and one last record), an `open` that
++  expects an error (an own meta of `meta_len` zero bytes, which spends no
++  number), and `promote`, the second of which is refused. The test drives
++  `LinkStreamSender`, compares every byte, and reads each stream through a
++  `LinkStreamAcceptor` of the other role.
++- `sequences` (49, 170 steps): one receiver each (`responder` reads `k_i2r`
++  streams, `initiator` reads `k_r2i` streams), starting at phase 0.
++  Operations, in order: `accept` (a sealed meta: the hex of `sealed_meta`,
++  then `then_zeros` zero bytes where that member is present; an accepted
++  stream gets an `id`), `record` (a stream's `id`, a `head` and the sealed
++  bytes after it), `end` (the carrier says the stream ended, `trailing` bytes
++  after the last whole record), `promote` and `retire_phase0`. Outcomes are
+   `stream` (with its number, phase and own meta), `dropped_stale`,
+   `dropped_replay`, `unit` (with the bytes and the last mark), `whole`, or
+-  `error` with the `LinkStreamError::code`. A refusal that closes the link
+-  ends its sequence; `link_stream_cut_short` does not. Each sequence records
+-  its final `stream_stale_phase` and `stream_dropped_replay` counts.
++  `error` with the `LinkStreamError::code`. A node closes the link at a
++  refusal that closes it (35 of the sequences hold one); where a sequence
++  goes on after one, it shows that the refusal changed nothing. Each sequence
++  records its final `stream_stale_phase` and `stream_dropped_replay` counts.
+ 
+ **Receiver rules the vectors fix:**
+ 
+-- a sealed meta is classified by its clear header, in order: shorter than
+-  26 bytes is `link_stream_meta_truncated` (so an empty one is too); a version
+-  other than 0x01 is `link_stream_version_unsupported`; phase 0 after phase 0
+-  is retired is `dropped_stale`, unopened; phase 1 before promotion is
+-  `link_stream_phase_before_promotion`; phase 2 or more is
++- a sealed meta is classified by its clear header, in order: an empty one is
++  `link_stream_meta_truncated`; a version other than 0x01 is
++  `link_stream_version_unsupported`, whatever the length; shorter than
++  26 bytes is `link_stream_meta_truncated`; longer than 65,535 is
++  `link_stream_meta_too_long`, and nothing of it is opened; phase 0 after
++  phase 0 is retired is `dropped_stale`, unopened; phase 1 before promotion
++  is `link_stream_phase_before_promotion`; phase 2 or more is
+   `link_stream_unknown_phase`;
+ - a held phase that fails AEAD is `link_stream_open_failed`;
+-- phase 0 is retired once a phase-1 meta opens (even one the window then
+-  drops), and by `retire_phase0`, which does nothing before a promotion;
++- phase 0 is retired by `retire_phase0` alone, which does nothing before a
++  promotion. A phase-1 stream retires nothing: streams overtake one another.
++  A second promotion is `link_stream_already_promoted` and changes nothing;
+ - the AEAD opens first; then a number had, or one 16,384 or more behind the
+   highest had, is `dropped_replay`. The window moves only for a meta that
+   opened and is shared by both phases. A stream dropped as stale spends no
+@@ -204,8 +217,14 @@ its promotion's. The Rust test checks the two files agree.
+   no key is used. A record that fails AEAD (changed, out of order, repeated,
+   of another stream, or with its last mark changed) is
+   `link_stream_open_failed`;
+-- a stream that ends before its last record opened is
+-  `link_stream_cut_short`: the stream is dropped and the link stays open.
++- at a stream's end: before the last record opened it is
++  `link_stream_cut_short`, with or without trailing bytes (a part of a record
++  is never opened), the stream is dropped and the link stays open; after the
++  last record, any trailing byte is `link_stream_after_last`.
++
++`link_stream_records_exhausted` (record 2^32 + 1) has no known answer: it
++takes 2^32 records to reach. The module's own tests reach it by setting the
++count.
+ 
+ ## The hardened link (FSD-009 §4)
+ 
+diff --git a/src/ciris-crypto/tests/vectors/transit/gen_link_stream.py b/src/ciris-crypto/tests/vectors/transit/gen_link_stream.py
+index ccd84c8..ea37eaf 100644
+--- a/src/ciris-crypto/tests/vectors/transit/gen_link_stream.py
++++ b/src/ciris-crypto/tests/vectors/transit/gen_link_stream.py
+@@ -46,7 +46,8 @@ LANE = 0x06
+ TAG = 16
+ HEADER = 10
+ UNIT_MAX = 16384
+-META_MAX = 65535 - HEADER - TAG
++SEALED_META_MAX = 65535
++META_MAX = SEALED_META_MAX - HEADER - TAG
+ WINDOW = 16384
+ LAST = 1 << 31
+ RECORDS_MAX = 1 << 32
+@@ -119,6 +120,32 @@ class Sealer:
+         return head.to_bytes(4, "big") + ct
+ 
+ 
++class Sender:
++    """One link's sending half: this end's direction key of the newest phase,
++    and the count of the streams it has opened."""
++
++    def __init__(self, link_id, k_dir0):
++        self.link_id = link_id
++        self.k_dir = k_dir0
++        self.phase = 0
++        self.next = 0
++
++    def promote(self, k_dir1):
++        if self.phase != 0:
++            raise Refusal("link_stream_already_promoted")
++        self.k_dir = k_dir1
++        self.phase = 1
++
++    def open(self, meta):
++        if len(meta) > META_MAX:
++            raise Refusal("link_stream_meta_too_long")
++        if self.next > 0xFFFFFFFFFFFFFFFF:
++            raise Refusal("link_stream_numbers_exhausted")
++        s = Sealer(self.k_dir, self.link_id, self.phase, self.next, meta)
++        self.next += 1
++        return s
++
++
+ class Refusal(Exception):
+     def __init__(self, code):
+         super().__init__(code)
+@@ -154,9 +181,13 @@ class Opener:
+         self.finished = last
+         return unit, last
+ 
+-    def end(self):
++    def end(self, trailing=0):
++        """The carrier says the stream ended, `trailing` bytes after the last
++        whole record."""
+         if not self.finished:
+             raise Refusal("link_stream_cut_short")
++        if trailing:
++            raise Refusal("link_stream_after_last")
+ 
+ 
+ class Receiver:
+@@ -181,10 +212,14 @@ class Receiver:
+             self.k[0] = None
+ 
+     def accept(self, sealed_meta: bytes):
+-        if len(sealed_meta) < HEADER + TAG:
++        if len(sealed_meta) == 0:
+             raise Refusal("link_stream_meta_truncated")
+         if sealed_meta[0] != VERSION:
+             raise Refusal("link_stream_version_unsupported")
++        if len(sealed_meta) < HEADER + TAG:
++            raise Refusal("link_stream_meta_truncated")
++        if len(sealed_meta) > SEALED_META_MAX:
++            raise Refusal("link_stream_meta_too_long")
+         phase = sealed_meta[1]
+         number = int.from_bytes(sealed_meta[2:HEADER], "big")
+         if phase == 0:
+@@ -202,8 +237,6 @@ class Receiver:
+             meta = AESGCM(key).decrypt(nonce(False, 0), sealed_meta[HEADER:], a)
+         except InvalidTag:
+             raise Refusal("link_stream_open_failed")
+-        if phase == 1:
+-            self.k[0] = None
+         fresh = (
+             self.highest is None
+             or number > self.highest
+@@ -275,15 +308,25 @@ class Seq:
+         return Sealer(self.keys.k[(kp, d)], self.keys.link_id, phase, number, meta)
+ 
+     def promote(self):
+-        self.rx.promote(self.keys.k[(1, self.direction)])
+-        self.steps.append({"op": "promote"})
++        step = {"op": "promote"}
++        try:
++            self.rx.promote(self.keys.k[(1, self.direction)])
++        except Refusal as r:
++            step["expect"] = "error"
++            step["code"] = r.code
++        self.steps.append(step)
+ 
+     def retire(self):
+         self.rx.retire_phase0()
+         self.steps.append({"op": "retire_phase0"})
+ 
+-    def accept(self, sealed_meta, sid=None, note=None):
++    def accept(self, sealed_meta, sid=None, note=None, then_zeros=0):
++        """`then_zeros` zero bytes follow `sealed_meta`: written as a count,
++        to keep a long run of them out of the file."""
+         step = {"op": "accept", "sealed_meta": hx(sealed_meta)}
++        if then_zeros:
++            step["then_zeros"] = then_zeros
++            sealed_meta = sealed_meta + bytes(then_zeros)
+         if note:
+             step["note"] = note
+         try:
+@@ -319,10 +362,10 @@ class Seq:
+         self.steps.append(step)
+         return unit
+ 
+-    def end(self, sid):
+-        step = {"op": "end", "id": sid}
++    def end(self, sid, trailing=0):
++        step = {"op": "end", "id": sid, "trailing": trailing}
+         try:
+-            self.openers[sid].end()
++            self.openers[sid].end(trailing)
+             step["expect"] = "whole"
+         except Refusal as r:
+             step["expect"] = "error"
+@@ -375,6 +418,48 @@ def whole_streams(keys):
+     return out
+ 
+ 
++def senders(keys):
++    """Each end's sending half: the count it keeps, and the direction and
++    phase it seals in."""
++    out = []
++    for role, direction in (("initiator", "i2r"), ("responder", "r2i")):
++        tx = Sender(keys.link_id, keys.k[(0, direction)])
++        steps = []
++
++        def opened(meta, tx=tx, steps=steps, role=role):
++            st = tx.open(meta)
++            steps.append(
++                {
++                    "op": "open",
++                    "meta": hx(meta),
++                    "number": tx.next - 1,
++                    "phase": tx.phase,
++                    "sealed_meta": hx(st.sealed_meta),
++                    "record": hx(st.seal(fill(role + "/rec/%d" % tx.next, 12), True)),
++                }
++            )
++
++        opened(b"")
++        opened(fill(role + "/m1", 20))
++        try:
++            tx.open(bytes(META_MAX + 1))
++            raise AssertionError("over-long meta accepted")
++        except Refusal as r:
++            steps.append({"op": "open", "meta_len": META_MAX + 1, "expect": "error", "code": r.code})
++        opened(fill(role + "/m2", 3))
++        tx.promote(keys.k[(1, direction)])
++        steps.append({"op": "promote"})
++        try:
++            tx.promote(keys.k[(1, direction)])
++            raise AssertionError("promoted twice")
++        except Refusal as r:
++            steps.append({"op": "promote", "expect": "error", "code": r.code})
++        opened(fill(role + "/m3", 7))
++        opened(b"")
++        out.append({"role": role, "steps": steps})
++    return out
++
++
+ def sequences(keys):
+     out = []
+ 
+@@ -455,23 +540,72 @@ def sequences(keys):
+     s.accept(s.sealer(0, 0xFFFFFFFFFFFFFFFF).sealed_meta, note="had")
+     s.accept(s.sealer(0, far).sealed_meta, note="far behind")
+ 
++    s = seq(
++        "window_small_advance",
++        "responder",
++        "The highest moves on by less than the window: the numbers that left it "
++        "are forgotten, and the numbers that took their place were never had. "
++        "10 + 16,384 is accepted after 10 left the window.",
++    )
++    for n in (10, 10 + WINDOW + 5):
++        s.accept(s.sealer(0, n).sealed_meta, "n%d" % n)
++    s.accept(s.sealer(0, 10 + WINDOW).sealed_meta, "edge", note="never had")
++    s.accept(s.sealer(0, 10 + WINDOW).sealed_meta, note="had now")
++    s.accept(s.sealer(0, 10).sealed_meta, note="left the window")
++
++    s = seq(
++        "window_advance_by_one_past_the_edge",
++        "responder",
++        "The first number past the old highest is forgotten too.",
++    )
++    for n in (10, 10 + WINDOW - 1, 10 + WINDOW + 1):
++        s.accept(s.sealer(0, n).sealed_meta, "n%d" % n)
++    s.accept(s.sealer(0, 10 + WINDOW).sealed_meta, "edge", note="never had")
++    s.accept(s.sealer(0, 10 + WINDOW - 1).sealed_meta, note="had, still in the window")
++
++    s = seq(
++        "window_advance_by_the_whole_window",
++        "responder",
++        "The highest moves on by exactly 16,384: only the new highest is had.",
++    )
++    for n in (10, 11, 11 + WINDOW):
++        s.accept(s.sealer(0, n).sealed_meta, "n%d" % n)
++    s.accept(s.sealer(0, 12).sealed_meta, "n12", note="16,383 behind, never had")
++    s.accept(s.sealer(0, 11).sealed_meta, note="16,384 behind")
++
++    s = seq(
++        "window_at_the_last_number",
++        "responder",
++        "The numbers end at 2^64 - 1. It is reached from just below.",
++    )
++    top = 0xFFFFFFFFFFFFFFFF
++    for n in (top - 2, top, top - 1):
++        s.accept(s.sealer(0, n).sealed_meta, "n%d" % (top - n))
++    s.accept(s.sealer(0, top).sealed_meta, note="had")
++    s.accept(s.sealer(0, top - WINDOW + 1).sealed_meta, "edge", note="16,383 behind")
++    s.accept(s.sealer(0, top - WINDOW).sealed_meta, note="16,384 behind")
++
+     s = seq(
+         "a_forged_number_moves_nothing",
+         "responder",
+-        "A meta under a far higher number that does not open closes the link and "
+-        "has not moved the window. (The receiver is not used after it; the file "
+-        "ends the sequence there.)",
++        "A meta under a far higher number that does not open closes the link. "
++        "The sequence goes on to show it moved nothing: 16,384 below the forged "
++        "number, and so far behind had the window moved, 101 is accepted.",
+     )
+     s.accept(s.sealer(0, 100).sealed_meta, "n100")
+     s.accept(flip(s.sealer(0, 100 + 10 * WINDOW).sealed_meta, HEADER + 3))
++    s.accept(s.sealer(0, 101).sealed_meta, "n101")
++    s.accept(s.sealer(0, 99).sealed_meta, "n99")
+ 
+     # --- phases ----------------------------------------------------------------
+     s = seq(
+         "promotion",
+         "responder",
+-        "Phase 0 is read until a phase-1 stream is accepted; after that a phase-0 "
+-        "stream is dropped as stale and the link stays open. A stream accepted in "
+-        "phase 0 reads on under its own key. Numbers go on across the change.",
++        "Phase 0 is read until the budget retires it, whatever phase-1 streams "
++        "came first: link streams overtake one another. After that a phase-0 "
++        "stream is dropped as stale, read or not, and the link stays open. A "
++        "stream accepted in phase 0 reads on under its own key. Numbers go on "
++        "across the change.",
+     )
+     early = s.sealer(0, 0, fill("pr/early", 10))
+     s.accept(early.sealed_meta, "early")
+@@ -479,10 +613,12 @@ def sequences(keys):
+     s.retire()
+     s.accept(s.sealer(0, 1).sealed_meta, "p0_1", note="retiring before a promotion does nothing")
+     s.promote()
+-    s.accept(s.sealer(0, 2).sealed_meta, "p0_2", note="phase 1 not seen yet")
+     one = s.sealer(1, 3, fill("pr/one", 10))
+     s.accept(one.sealed_meta, "one")
++    s.accept(s.sealer(0, 2).sealed_meta, "p0_2", note="a phase-0 stream that a phase-1 stream passed")
++    s.retire()
+     s.accept(s.sealer(0, 4).sealed_meta, note="phase 0 is retired")
++    s.accept(flip(s.sealer(0, 5, fill("pr/junk", 9)).sealed_meta, HEADER + 4), note="stale by its clear header; it is not opened")
+     s.accept(s.sealer(1, 4).sealed_meta, "p1_4", note="a dropped stream spent no number")
+     s.accept(s.sealer(1, 2).sealed_meta, note="number 2 was had in phase 0")
+     s.record("early", early.seal(fill("pr/early/2", 50), True))
+@@ -501,6 +637,15 @@ def sequences(keys):
+     s.accept(s.sealer(0, 1).sealed_meta)
+     s.accept(s.sealer(1, 1).sealed_meta, "p1")
+ 
++    s = seq(
++        "promoted_twice",
++        "responder",
++        "A link is promoted at most once. The second try changes nothing.",
++    )
++    s.promote()
++    s.promote()
++    s.accept(s.sealer(1, 0).sealed_meta, "p1")
++
+     s = seq(
+         "phase_one_before_promotion",
+         "responder",
+@@ -557,6 +702,36 @@ def sequences(keys):
+         s = seq(name, "responder", "A sealed meta shorter than a header and a tag closes the link.")
+         s.accept(s.sealer(0, 0).sealed_meta[:cut])
+ 
++    s = seq(
++        "version_read_before_length",
++        "responder",
++        "The version byte is read first: one byte of another version is refused by its version.",
++    )
++    s.accept(bytes([2]))
++
++    s = seq(
++        "meta_over_the_bound",
++        "responder",
++        "A sealed meta of 65,536 bytes closes the link, and nothing of it is opened: "
++        "these bytes are zeros after the header.",
++    )
++    s.accept(bytes([VERSION, 0]) + (0).to_bytes(8, "big"), then_zeros=SEALED_META_MAX + 1 - HEADER)
++
++    s = seq(
++        "meta_at_the_bound_is_read",
++        "responder",
++        "At exactly 65,535 bytes the meta is read: these zeros do not open.",
++    )
++    s.accept(bytes([VERSION, 0]) + (0).to_bytes(8, "big"), then_zeros=SEALED_META_MAX - HEADER)
++
++    s = seq(
++        "meta_of_another_link",
++        "responder",
++        "A stream sealed under the same keys for another link id does not open.",
++    )
++    other_link = bytes(b ^ 0x01 for b in keys.link_id)
++    s.accept(Sealer(keys.k[(0, "i2r")], other_link, 0, 0, b"").sealed_meta)
++
+     whole = Seq(keys, "", "responder", "").sealer(0, 9, fill("tamper/meta", 24)).sealed_meta
+     for name, i, what in (
+         ("meta_number_changed", HEADER - 1, "its number"),
+@@ -649,6 +824,21 @@ def sequences(keys):
+     s, tx = with_stream("cut_short_before_any_record", "A stream that ends after its meta is cut short.")
+     s.end("s")
+ 
++    s, tx = with_stream(
++        "cut_short_inside_a_record",
++        "A stream that ends inside a record is cut short: the part of the record is "
++        "counted as trailing bytes and is never opened. The link stays open.",
++    )
++    s.record("s", tx.seal(fill("ci/1", 30), False))
++    s.end("s", trailing=17)
++
++    s, tx = with_stream(
++        "bytes_after_the_last_record",
++        "Bytes after the last record, too few to be a record's head, close the link.",
++    )
++    s.record("s", tx.seal(fill("al/1", 30), True))
++    s.end("s", trailing=3)
++
+     return [s.out() for s in out]
+ 
+ 
+@@ -685,6 +875,7 @@ def main():
+         "limits": {
+             "unit_max": UNIT_MAX,
+             "meta_max": META_MAX,
++            "sealed_meta_max": SEALED_META_MAX,
+             "window": WINDOW,
+             "records_max": RECORDS_MAX,
+         },
+@@ -692,19 +883,25 @@ def main():
+         "replay_rule": (
+             "Each sequence is one receiver, starting with the phase-0 key of the "
+             "direction it reads. Run the steps in order. An accept that expects "
+-            "'stream' gives the stream its id; record and end steps name it. "
+-            "After a step that expects an error whose refusal closes the link, "
+-            "the sequence ends. The two counters are the receiver's at the end."
++            "'stream' gives the stream its id; record and end steps name it. An "
++            "end step gives the bytes that came after the last whole record. "
++            "A node closes the link at a refusal that closes it; where a "
++            "sequence goes on after one, it shows that the refusal changed "
++            "nothing. The two counters are the receiver's at the end."
+         ),
+         "stream_keys": stream_keys,
+         "streams": whole_streams(keys),
++        "senders": senders(keys),
+         "sequences": sequences(keys),
+     }
+     with open(OUT, "w") as f:
+         json.dump(doc, f, indent=1, sort_keys=True)
+         f.write("\n")
+     steps = sum(len(s["steps"]) for s in doc["sequences"])
+-    print("wrote %s: %d streams, %d sequences, %d steps" % (os.path.basename(OUT), len(doc["streams"]), len(doc["sequences"]), steps))
++    print(
++        "wrote %s: %d streams, %d senders, %d sequences, %d steps"
++        % (os.path.basename(OUT), len(doc["streams"]), len(doc["senders"]), len(doc["sequences"]), steps)
++    )
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/ciris-crypto/tests/vectors/transit/transit_link_stream_v1.json b/src/ciris-crypto/tests/vectors/transit/transit_link_stream_v1.json
+index ad2628e..91b06d1 100644
+--- a/src/ciris-crypto/tests/vectors/transit/transit_link_stream_v1.json
++++ b/src/ciris-crypto/tests/vectors/transit/transit_link_stream_v1.json
+@@ -25,10 +25,131 @@
+  "limits": {
+   "meta_max": 65509,
+   "records_max": 4294967296,
++  "sealed_meta_max": 65535,
+   "unit_max": 16384,
+   "window": 16384
+  },
+- "replay_rule": "Each sequence is one receiver, starting with the phase-0 key of the direction it reads. Run the steps in order. An accept that expects 'stream' gives the stream its id; record and end steps name it. After a step that expects an error whose refusal closes the link, the sequence ends. The two counters are the receiver's at the end.",
++ "replay_rule": "Each sequence is one receiver, starting with the phase-0 key of the direction it reads. Run the steps in order. An accept that expects 'stream' gives the stream its id; record and end steps name it. An end step gives the bytes that came after the last whole record. A node closes the link at a refusal that closes it; where a sequence goes on after one, it shows that the refusal changed nothing. The two counters are the receiver's at the end.",
++ "senders": [
++  {
++   "role": "initiator",
++   "steps": [
++    {
++     "meta": "",
++     "number": 0,
++     "op": "open",
++     "phase": 0,
++     "record": "8000001c71f68a92e158388ce98559958952b6b95ede31db5532fe46aad34162",
++     "sealed_meta": "01000000000000000000343cdfe7160270f7ac05b224f68ecd95"
++    },
++    {
++     "meta": "e8e8819eaec036f990e9012eb2322b9c0d765c90",
++     "number": 1,
++     "op": "open",
++     "phase": 0,
++     "record": "8000001cce468ac42cf71dcd22e950f433d9d35da7353980d968f46fe8a009ed",
++     "sealed_meta": "01000000000000000001291f28fe2d3cd701ba1016734ef5551e80acace2f713a12ac52b538e20ec0ff267c2762d"
++    },
++    {
++     "code": "link_stream_meta_too_long",
++     "expect": "error",
++     "meta_len": 65510,
++     "op": "open"
++    },
++    {
++     "meta": "ce36a7",
++     "number": 2,
++     "op": "open",
++     "phase": 0,
++     "record": "8000001c7cf1ace2055bf402cdd2ca8e57e975ae1b4286bc6b0da18112eb920d",
++     "sealed_meta": "0100000000000000000227a73f4ab7b28c6235a764fcd940fd423b54fe"
++    },
++    {
++     "op": "promote"
++    },
++    {
++     "code": "link_stream_already_promoted",
++     "expect": "error",
++     "op": "promote"
++    },
++    {
++     "meta": "ae53e2401945d4",
++     "number": 3,
++     "op": "open",
++     "phase": 1,
++     "record": "8000001ce131b5e457100513be18374699e07f3268ecebfb09159e8b4a988605",
++     "sealed_meta": "010100000000000000034585443f7cfe096741750952926746da8772ac6c6982fa"
++    },
++    {
++     "meta": "",
++     "number": 4,
++     "op": "open",
++     "phase": 1,
++     "record": "8000001cc9d975c8d5de705403ac5686834509c6ed07fcd389048b8cec39bc19",
++     "sealed_meta": "01010000000000000004a62d600e45cac6111f7bd21d27a5af4f"
++    }
++   ]
++  },
++  {
++   "role": "responder",
++   "steps": [
++    {
++     "meta": "",
++     "number": 0,
++     "op": "open",
++     "phase": 0,
++     "record": "8000001c3501b5dcb9066b00d5cb495a46793b2633d2696e1e102b87e773dde2",
++     "sealed_meta": "010000000000000000003fc84388886cb990f7a2527bddc1308d"
++    },
++    {
++     "meta": "083f61ff6aaa907c830a828c1d045d988ba0b401",
++     "number": 1,
++     "op": "open",
++     "phase": 0,
++     "record": "8000001c6aa2d2356744cd8b72207acf4d632be05d2a6088ea34b031b72dbbd9",
++     "sealed_meta": "010000000000000000019d3d1e0f8bd992fd2534fe51df6f33f5af9441890d408a0b0da8e0ceae7ad05271c971c2"
++    },
++    {
++     "code": "link_stream_meta_too_long",
++     "expect": "error",
++     "meta_len": 65510,
++     "op": "open"
++    },
++    {
++     "meta": "d5088e",
++     "number": 2,
++     "op": "open",
++     "phase": 0,
++     "record": "8000001cebcf87029ee591d0a76904f34a8aeee2021ed7b50c48d70aebde810e",
++     "sealed_meta": "010000000000000000028b89980122ba628d9d9e80019548e4203751b8"
++    },
++    {
++     "op": "promote"
++    },
++    {
++     "code": "link_stream_already_promoted",
++     "expect": "error",
++     "op": "promote"
++    },
++    {
++     "meta": "8875e51e2c08d3",
++     "number": 3,
++     "op": "open",
++     "phase": 1,
++     "record": "8000001cd744cfe0c99397958774880fc77faba842be0189470de290f738027d",
++     "sealed_meta": "01010000000000000003c3906247b5c9ed258a7c238670a3c6e28a9e451ad7bfd1"
++    },
++    {
++     "meta": "",
++     "number": 4,
++     "op": "open",
++     "phase": 1,
++     "record": "8000001cec5a190f4d1688753ff8efcdec0ac08c26c3f4d56ed2a49ba30ecce6",
++     "sealed_meta": "01010000000000000004894871b511655a1a7b6f9ed96ff5406d"
++    }
++   ]
++  }
++ ],
+  "sequences": [
+   {
+    "description": "Three phase-0 streams read whole: an empty one, one of two records, and one with a long unit (a full one to the responder) and an empty last record.",
+@@ -56,7 +177,8 @@
+     {
+      "expect": "whole",
+      "id": "a",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "stream",
+@@ -88,7 +210,8 @@
+     {
+      "expect": "whole",
+      "id": "b",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "stream",
+@@ -129,7 +252,8 @@
+     {
+      "expect": "whole",
+      "id": "c",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     }
+    ],
+    "stream_dropped_replay": 0,
+@@ -161,7 +285,8 @@
+     {
+      "expect": "whole",
+      "id": "a",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "stream",
+@@ -193,7 +318,8 @@
+     {
+      "expect": "whole",
+      "id": "b",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "stream",
+@@ -234,7 +360,8 @@
+     {
+      "expect": "whole",
+      "id": "c",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     }
+    ],
+    "stream_dropped_replay": 0,
+@@ -344,22 +471,26 @@
+     {
+      "expect": "whole",
+      "id": "s0",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "whole",
+      "id": "s3",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "whole",
+      "id": "s4",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "whole",
+      "id": "s5",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     }
+    ],
+    "stream_dropped_replay": 1,
+@@ -498,7 +629,218 @@
+    "stream_stale_phase": 0
+   },
+   {
+-   "description": "A meta under a far higher number that does not open closes the link and has not moved the window. (The receiver is not used after it; the file ends the sequence there.)",
++   "description": "The highest moves on by less than the window: the numbers that left it are forgotten, and the numbers that took their place were never had. 10 + 16,384 is accepted after 10 left the window.",
++   "name": "window_small_advance",
++   "receiver": "responder",
++   "steps": [
++    {
++     "expect": "stream",
++     "id": "n10",
++     "meta": "",
++     "number": 10,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000000a9397a5e5b4ca91a089dd49bdb987fc0c"
++    },
++    {
++     "expect": "stream",
++     "id": "n16399",
++     "meta": "",
++     "number": 16399,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000400fab55cc42882896c1148c903358ff1667"
++    },
++    {
++     "expect": "stream",
++     "id": "edge",
++     "meta": "",
++     "note": "never had",
++     "number": 16394,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000400af2b29b5ae3f88e3efc47586cf4613d74"
++    },
++    {
++     "expect": "dropped_replay",
++     "note": "had now",
++     "op": "accept",
++     "sealed_meta": "0100000000000000400af2b29b5ae3f88e3efc47586cf4613d74"
++    },
++    {
++     "expect": "dropped_replay",
++     "note": "left the window",
++     "op": "accept",
++     "sealed_meta": "0100000000000000000a9397a5e5b4ca91a089dd49bdb987fc0c"
++    }
++   ],
++   "stream_dropped_replay": 2,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "The first number past the old highest is forgotten too.",
++   "name": "window_advance_by_one_past_the_edge",
++   "receiver": "responder",
++   "steps": [
++    {
++     "expect": "stream",
++     "id": "n10",
++     "meta": "",
++     "number": 10,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000000a9397a5e5b4ca91a089dd49bdb987fc0c"
++    },
++    {
++     "expect": "stream",
++     "id": "n16393",
++     "meta": "",
++     "number": 16393,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "010000000000000040092bf2ebed1b2b2235cf65bce1ca2354dc"
++    },
++    {
++     "expect": "stream",
++     "id": "n16395",
++     "meta": "",
++     "number": 16395,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000400b2b067c322cfba57a3e4586bc97eee284"
++    },
++    {
++     "expect": "stream",
++     "id": "edge",
++     "meta": "",
++     "note": "never had",
++     "number": 16394,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000400af2b29b5ae3f88e3efc47586cf4613d74"
++    },
++    {
++     "expect": "dropped_replay",
++     "note": "had, still in the window",
++     "op": "accept",
++     "sealed_meta": "010000000000000040092bf2ebed1b2b2235cf65bce1ca2354dc"
++    }
++   ],
++   "stream_dropped_replay": 1,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "The highest moves on by exactly 16,384: only the new highest is had.",
++   "name": "window_advance_by_the_whole_window",
++   "receiver": "responder",
++   "steps": [
++    {
++     "expect": "stream",
++     "id": "n10",
++     "meta": "",
++     "number": 10,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000000a9397a5e5b4ca91a089dd49bdb987fc0c"
++    },
++    {
++     "expect": "stream",
++     "id": "n11",
++     "meta": "",
++     "number": 11,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000000b73613d07968494d9204e2faf78363a2e"
++    },
++    {
++     "expect": "stream",
++     "id": "n16395",
++     "meta": "",
++     "number": 16395,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000400b2b067c322cfba57a3e4586bc97eee284"
++    },
++    {
++     "expect": "stream",
++     "id": "n12",
++     "meta": "",
++     "note": "16,383 behind, never had",
++     "number": 12,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000000cde3ceca459d3ad5847fa71efd7c90182"
++    },
++    {
++     "expect": "dropped_replay",
++     "note": "16,384 behind",
++     "op": "accept",
++     "sealed_meta": "0100000000000000000b73613d07968494d9204e2faf78363a2e"
++    }
++   ],
++   "stream_dropped_replay": 1,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "The numbers end at 2^64 - 1. It is reached from just below.",
++   "name": "window_at_the_last_number",
++   "receiver": "responder",
++   "steps": [
++    {
++     "expect": "stream",
++     "id": "n2",
++     "meta": "",
++     "number": 18446744073709551613,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100fffffffffffffffd9b4cae80b9a0731ab4c67871a9a9de12"
++    },
++    {
++     "expect": "stream",
++     "id": "n0",
++     "meta": "",
++     "number": 18446744073709551615,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100ffffffffffffffff6be624dd0488a6cd3589f406dca8a8c1"
++    },
++    {
++     "expect": "stream",
++     "id": "n1",
++     "meta": "",
++     "number": 18446744073709551614,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100fffffffffffffffe5e54012c11cb2599275b91ceb7fd0d79"
++    },
++    {
++     "expect": "dropped_replay",
++     "note": "had",
++     "op": "accept",
++     "sealed_meta": "0100ffffffffffffffff6be624dd0488a6cd3589f406dca8a8c1"
++    },
++    {
++     "expect": "stream",
++     "id": "edge",
++     "meta": "",
++     "note": "16,383 behind",
++     "number": 18446744073709535232,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100ffffffffffffc000acc3743368a2c43ea6966cec7d861220"
++    },
++    {
++     "expect": "dropped_replay",
++     "note": "16,384 behind",
++     "op": "accept",
++     "sealed_meta": "0100ffffffffffffbfffaea8cd66ad693daff3ecd9cd0c34bdb1"
++    }
++   ],
++   "stream_dropped_replay": 2,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "A meta under a far higher number that does not open closes the link. The sequence goes on to show it moved nothing: 16,384 below the forged number, and so far behind had the window moved, 101 is accepted.",
+    "name": "a_forged_number_moves_nothing",
+    "receiver": "responder",
+    "steps": [
+@@ -516,13 +858,31 @@
+      "expect": "error",
+      "op": "accept",
+      "sealed_meta": "01000000000000028064ff7844896590500901c1037dddd3dee7"
++    },
++    {
++     "expect": "stream",
++     "id": "n101",
++     "meta": "",
++     "number": 101,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "01000000000000000065eae0225a6f3a4a2cb452829377c5ea20"
++    },
++    {
++     "expect": "stream",
++     "id": "n99",
++     "meta": "",
++     "number": 99,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "01000000000000000063495b7c8ad40309cc77a156842f25c34b"
+     }
+    ],
+    "stream_dropped_replay": 0,
+    "stream_stale_phase": 0
+   },
+   {
+-   "description": "Phase 0 is read until a phase-1 stream is accepted; after that a phase-0 stream is dropped as stale and the link stays open. A stream accepted in phase 0 reads on under its own key. Numbers go on across the change.",
++   "description": "Phase 0 is read until the budget retires it, whatever phase-1 streams came first: link streams overtake one another. After that a phase-0 stream is dropped as stale, read or not, and the link stays open. A stream accepted in phase 0 reads on under its own key. Numbers go on across the change.",
+    "name": "promotion",
+    "receiver": "responder",
+    "steps": [
+@@ -560,24 +920,27 @@
+     {
+      "op": "promote"
+     },
++    {
++     "expect": "stream",
++     "id": "one",
++     "meta": "49e952f29e37ca2dfc71",
++     "number": 3,
++     "op": "accept",
++     "phase": 1,
++     "sealed_meta": "01010000000000000003a23ff48dfb8c1727cec3c0967598c11a3ff87509db0982e7043d"
++    },
+     {
+      "expect": "stream",
+      "id": "p0_2",
+      "meta": "",
+-     "note": "phase 1 not seen yet",
++     "note": "a phase-0 stream that a phase-1 stream passed",
+      "number": 2,
+      "op": "accept",
+      "phase": 0,
+      "sealed_meta": "010000000000000000023d1d1d0f97634faa3cc1ade61f72b8f8"
+     },
+     {
+-     "expect": "stream",
+-     "id": "one",
+-     "meta": "49e952f29e37ca2dfc71",
+-     "number": 3,
+-     "op": "accept",
+-     "phase": 1,
+-     "sealed_meta": "01010000000000000003a23ff48dfb8c1727cec3c0967598c11a3ff87509db0982e7043d"
++     "op": "retire_phase0"
+     },
+     {
+      "expect": "dropped_stale",
+@@ -585,6 +948,12 @@
+      "op": "accept",
+      "sealed_meta": "01000000000000000004320e49bd1b8bfd0705902cfe0bf9b828"
+     },
++    {
++     "expect": "dropped_stale",
++     "note": "stale by its clear header; it is not opened",
++     "op": "accept",
++     "sealed_meta": "01000000000000000005f2a4cbd4904314994d688a0b0b6de6e336ed8a065b32093bfb"
++    },
+     {
+      "expect": "stream",
+      "id": "p1_4",
+@@ -613,7 +982,8 @@
+     {
+      "expect": "whole",
+      "id": "early",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "expect": "unit",
+@@ -627,11 +997,12 @@
+     {
+      "expect": "whole",
+      "id": "one",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     }
+    ],
+    "stream_dropped_replay": 1,
+-   "stream_stale_phase": 1
++   "stream_stale_phase": 2
+   },
+   {
+    "description": "The handshake budget retires phase 0 before any phase-1 stream came.",
+@@ -671,6 +1042,32 @@
+    "stream_dropped_replay": 0,
+    "stream_stale_phase": 1
+   },
++  {
++   "description": "A link is promoted at most once. The second try changes nothing.",
++   "name": "promoted_twice",
++   "receiver": "responder",
++   "steps": [
++    {
++     "op": "promote"
++    },
++    {
++     "code": "link_stream_already_promoted",
++     "expect": "error",
++     "op": "promote"
++    },
++    {
++     "expect": "stream",
++     "id": "p1",
++     "meta": "",
++     "number": 0,
++     "op": "accept",
++     "phase": 1,
++     "sealed_meta": "010100000000000000006607d12cb74cd0a4055ed6cf28b5c17a"
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
+   {
+    "description": "A phase-1 stream on a link not promoted closes the link.",
+    "name": "phase_one_before_promotion",
+@@ -845,6 +1242,68 @@
+    "stream_dropped_replay": 0,
+    "stream_stale_phase": 0
+   },
++  {
++   "description": "The version byte is read first: one byte of another version is refused by its version.",
++   "name": "version_read_before_length",
++   "receiver": "responder",
++   "steps": [
++    {
++     "code": "link_stream_version_unsupported",
++     "expect": "error",
++     "op": "accept",
++     "sealed_meta": "02"
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "A sealed meta of 65,536 bytes closes the link, and nothing of it is opened: these bytes are zeros after the header.",
++   "name": "meta_over_the_bound",
++   "receiver": "responder",
++   "steps": [
++    {
++     "code": "link_stream_meta_too_long",
++     "expect": "error",
++     "op": "accept",
++     "sealed_meta": "01000000000000000000",
++     "then_zeros": 65526
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "At exactly 65,535 bytes the meta is read: these zeros do not open.",
++   "name": "meta_at_the_bound_is_read",
++   "receiver": "responder",
++   "steps": [
++    {
++     "code": "link_stream_open_failed",
++     "expect": "error",
++     "op": "accept",
++     "sealed_meta": "01000000000000000000",
++     "then_zeros": 65525
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "A stream sealed under the same keys for another link id does not open.",
++   "name": "meta_of_another_link",
++   "receiver": "responder",
++   "steps": [
++    {
++     "code": "link_stream_open_failed",
++     "expect": "error",
++     "op": "accept",
++     "sealed_meta": "01000000000000000000b825743eee33eb49ce249fc078bc4f90"
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
+   {
+    "description": "A meta with a bit of its number changed does not open.",
+    "name": "meta_number_changed",
+@@ -1155,7 +1614,8 @@
+     {
+      "expect": "whole",
+      "id": "s",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     },
+     {
+      "code": "link_stream_after_last",
+@@ -1335,7 +1795,8 @@
+      "code": "link_stream_cut_short",
+      "expect": "error",
+      "id": "s",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
+     }
+    ],
+    "stream_dropped_replay": 0,
+@@ -1359,7 +1820,76 @@
+      "code": "link_stream_cut_short",
+      "expect": "error",
+      "id": "s",
+-     "op": "end"
++     "op": "end",
++     "trailing": 0
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "A stream that ends inside a record is cut short: the part of the record is counted as trailing bytes and is never opened. The link stays open.",
++   "name": "cut_short_inside_a_record",
++   "receiver": "responder",
++   "steps": [
++    {
++     "expect": "stream",
++     "id": "s",
++     "meta": "5cd7ee50debe",
++     "number": 0,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "0100000000000000000045c3cb027fbc5786355d0d6f2954b862f96db6f44a79"
++    },
++    {
++     "expect": "unit",
++     "head": "0000002e",
++     "id": "s",
++     "last": false,
++     "op": "record",
++     "sealed": "7d73756a159a48e8e980e117e30eab15dcd16d6109c49cbca166ff365d65ae389a36347a94057040ae7184b25b79",
++     "unit": "41b384e4389a3fbe8f284a266d81c35044eb979b592a8e336c33e51bca21"
++    },
++    {
++     "code": "link_stream_cut_short",
++     "expect": "error",
++     "id": "s",
++     "op": "end",
++     "trailing": 17
++    }
++   ],
++   "stream_dropped_replay": 0,
++   "stream_stale_phase": 0
++  },
++  {
++   "description": "Bytes after the last record, too few to be a record's head, close the link.",
++   "name": "bytes_after_the_last_record",
++   "receiver": "responder",
++   "steps": [
++    {
++     "expect": "stream",
++     "id": "s",
++     "meta": "aaca7c59ddf8",
++     "number": 0,
++     "op": "accept",
++     "phase": 0,
++     "sealed_meta": "01000000000000000000b3de590b7cfa253ae36574783386ce90d5ae8721b80d"
++    },
++    {
++     "expect": "unit",
++     "head": "8000002e",
++     "id": "s",
++     "last": true,
++     "op": "record",
++     "sealed": "489b99b80045f308cc32ccdc9c1c555c5014178ed6620d711b4b9f691f9c53e45a0a736b211e63fe9816a9c464a1",
++     "unit": "22517b81f47f918be300e2ebf5a5dbf00494756e73791074ab2152844115"
++    },
++    {
++     "code": "link_stream_after_last",
++     "expect": "error",
++     "id": "s",
++     "op": "end",
++     "trailing": 3
+     }
+    ],
+    "stream_dropped_replay": 0,
+-- 
+2.43.0
+
