@@ -1,7 +1,8 @@
 name: fork timing
 
-# Throwaway, on its own branch only: how long each live_receipt test takes, one
-# at a time, on two commits. The branch is deleted when the run is done.
+# Throwaway, on its own branch only: the live_receipt tests one at a time, on
+# three commits in turn on ONE machine, so that the machine is the same for
+# all. The branch is deleted when the run is done.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -15,35 +16,48 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
-  time:
-    name: ${{ matrix.at.name }} ${{ matrix.run }}
+  paired:
+    name: paired ${{ matrix.run }}
     strategy:
       fail-fast: false
       matrix:
-        at:
-          - { name: main-9430b3f1, ref: 9430b3f18b044c508cedb96a96ae44c48dd00ac2 }
-          - { name: doors-e2beba4d, ref: e2beba4df15abf9bce7aa4d13e31b5d3642d0b29 }
-        run: [1, 2, 3, 4]
+        run: [1, 2, 3]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.at.ref }}
+          fetch-depth: 0
       - name: the machine
         run: lscpu | grep -E 'Model name|^CPU\(s\)|MHz'; openssl speed -seconds 2 sha256 2>/dev/null | tail -1
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
         timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.97.0
-      - name: build
-        run: >-
-          cargo test --lib --no-run --message-format=json
-          --features "transport-reticulum mesh-harness test-anchor"
-          | jq -r 'select(.executable != null) | .executable' | tail -1 > bin.txt
-          && test -s bin.txt && cat bin.txt
-      # The variable only lets the built test program print each test's time.
-      - name: live_receipt_tests, one at a time
-        run: >-
-          RUSTC_BOOTSTRAP=1 "$(cat bin.txt)"
-          mesh::wire::blob::tests::live_receipt_tests
-          --test-threads=1 -Z unstable-options --report-time --show-output
+      - name: build the three
+        run: |
+          build() {
+            git checkout -q --force "$2"
+            cargo test --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tail -1 > bin.txt
+            test -s bin.txt
+            cp "$(cat bin.txt)" "$RUNNER_TEMP/$1"
+          }
+          build main 9430b3f18b044c508cedb96a96ae44c48dd00ac2
+          build c96528c7 c96528c7aa64de8687523ab2d0db131a450458d0
+          build e2beba4d e2beba4df15abf9bce7aa4d13e31b5d3642d0b29
+          sha256sum "$RUNNER_TEMP"/main "$RUNNER_TEMP"/c96528c7 "$RUNNER_TEMP"/e2beba4d
+      # Each round has another order, so that no commit always runs first. The
+      # tests whose first answer is lost never end in time; they are left out.
+      - name: three rounds
+        run: |
+          round() {
+            for n in "$@"; do
+              echo "BEGIN $n round $r"
+              RUSTC_BOOTSTRAP=1 "$RUNNER_TEMP/$n" live_receipt_tests::a_chunked live_receipt_tests::a_one_blob \
+                --skip first_answer_is_lost --test-threads=1 -Z unstable-options --report-time --show-output || true
+              echo "END $n round $r"
+            done
+          }
+          r=1; round main c96528c7 e2beba4d
+          r=2; round c96528c7 e2beba4d main
+          r=3; round e2beba4d main c96528c7
