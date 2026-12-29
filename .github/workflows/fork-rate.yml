@@ -1,0 +1,145 @@
+name: fork rate
+
+# Throwaway, on its own branch only: the ignored measurement of a call's
+# pictures over the real link layer, its four cases with a rate, on two
+# commits in turn, or with Windows' timer tick at 1 ms and as it is.
+# The sources are changed in the runner's own copy only, for the measurement:
+# the cases without a rate are left out, and the packets sent are printed.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-rate.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  rate:
+    name: rate ${{ matrix.what }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 781065b8 is the commit that moved leviculum to ciris.5.
+          - what: Windows, the pin alone
+            os: windows-latest
+            one: f45ea6937729c1c83edc2e12a0fc97d710b186c9
+            two: 781065b88166e34afb1b5daef238d364f36031cc
+            legs: one two two one
+          - what: Windows, the timer
+            os: windows-latest
+            one: 17d216252050b5b14ff2eea35ded8db5ca156186
+            two: ""
+            legs: one one-1ms one-1ms one
+          - what: macOS, before and after
+            os: macos-latest
+            one: f45ea6937729c1c83edc2e12a0fc97d710b186c9
+            two: 17d216252050b5b14ff2eea35ded8db5ca156186
+            legs: one two two one
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the change for the measurement
+        run: |
+          cat > ../change.py <<'PY'
+          def put(path, pairs):
+              s = open(path, encoding="utf-8", newline="").read()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old, s.count(old))
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8", newline="").write(s)
+
+          tests = '#[cfg(test)]\n#[path = "rns/tests.rs"]\n'
+          put("src/mesh/rns.rs", [(tests, """#[cfg(test)]
+          impl RnsLink {
+              pub(crate) fn probe(&self) -> String {
+                  let s = self.inner.node.egress_stats();
+                  let packets: u64 = s.classes.iter().map(|c| c.sent_packets).sum();
+                  let bytes: u64 = s.classes.iter().map(|c| c.sent_bytes).sum();
+                  let tx: u64 = self.inner.node.interface_stats().iter().map(|i| i.tx_bytes).sum();
+                  format!(
+                      "packets {packets} bytes {bytes} direct {} queued {} tx {tx}",
+                      s.direct_packets, s.queued_packets
+                  )
+              }
+          }
+
+          """ + tests)])
+          start = "async fn node_measure_each_picture_until_it_is_whole_alone_and_beside_a_file() {\n"
+          loop = "    for (what, uplink, file, shaped) in cases {\n"
+          put("src/mesh/node/wire_witness_call_measure.rs", [
+              (start, start + """    #[cfg(windows)]
+              #[allow(unsafe_code)]
+              if std::env::var_os("TIMER_1MS").is_some() {
+                  #[link(name = "winmm")]
+                  extern "system" {
+                      fn timeBeginPeriod(period: u32) -> u32;
+                  }
+                  // A plain Win32 call, no pointers: the timer tick is 1 ms for this process.
+                  let done = unsafe { timeBeginPeriod(1) };
+                  println!("TIMER raised to 1 ms, answer {done}");
+              }
+              let ticks = std::time::Instant::now();
+              for _ in 0..200 {
+                  tokio::time::sleep(Duration::from_millis(1)).await;
+              }
+              println!("TICK 200 sleeps of 1 ms took {:?}", ticks.elapsed());
+          """),
+              (loop, loop + """        if uplink.is_none() {
+                      continue;
+                  }
+          """),
+              ("    let from = r.clock.now_ms();\n", """    let from = r.clock.now_ms();
+              println!("PROBE start opened {} {}", alice.count(TOKEN_OUT_OPENED), r._layers[0].probe());
+          """),
+              ("    let read = Read {\n", """    println!(
+                  "PROBE end opened {} {} after {} ms",
+                  alice.count(TOKEN_OUT_OPENED),
+                  r._layers[0].probe(),
+                  now - from
+              );
+              let read = Read {
+          """),
+          ])
+          PY
+      - name: build
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            [ -n "$2" ] || return 0
+            git checkout -q --force "$2"
+            "$(command -v python3 || command -v python)" ../change.py
+            git diff --stat
+            rm -rf target/debug/incremental
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
+          }
+          build one "${{ matrix.one }}"
+          build two "${{ matrix.two }}"
+      - name: rounds
+        run: |
+          for leg in ${{ matrix.legs }}; do
+            echo "BEGIN $leg"
+            unset TIMER_1MS
+            case $leg in *-1ms) export TIMER_1MS=1 ;; esac
+            "../bins/${leg%-1ms}.exe" node_measure_each_picture_until_it_is_whole_alone_and_beside_a_file --ignored --nocapture || true
+            echo "END $leg"
+          done
