@@ -1,8 +1,8 @@
 name: fork timing
 
 # Throwaway, on its own branch only: the live_receipt tests one at a time, on
-# two commits in turn on ONE machine, so that the machine is the same for
-# both. The branch is deleted when the run is done.
+# three commits in turn on ONE machine, so that the machine is the same for
+# all. The branch is deleted when the run is done.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -23,7 +23,7 @@ jobs:
       matrix:
         run: [1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,19 +33,24 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
         timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.97.0
-      - name: build the two
+      - name: build the three
         run: |
+          set -o pipefail
           build() {
             git checkout -q --force "$2"
-            cargo test --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+            rm -rf target/debug/incremental
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
               | jq -r 'select(.executable != null) | .executable' | tail -1 > bin.txt
             test -s bin.txt
             cp "$(cat bin.txt)" "$RUNNER_TEMP/$1"
           }
           build adopt fe5cc7685a9e123382efaf6488d9300842e1ec29
+          build middle ec8ab590fe30535535e75253329fb4514589b48a
           build doors fc0c6574127b34876534cb029f89c817097d94a9
-          sha256sum "$RUNNER_TEMP"/adopt "$RUNNER_TEMP"/doors
-      # Each round has another order, so that no commit always runs first. The
+          sha256sum "$RUNNER_TEMP"/adopt "$RUNNER_TEMP"/middle "$RUNNER_TEMP"/doors
+          df -h . | tail -1
+      # The six rounds are the six orders of three, so each commit runs first,
+      # second and last twice, and follows each other one equally often. The
       # tests whose first answer is lost never end in time; they are left out.
       - name: six rounds
         run: |
@@ -57,9 +62,9 @@ jobs:
               echo "END $n round $r"
             done
           }
-          r=1; round adopt doors
-          r=2; round doors adopt
-          r=3; round adopt doors
-          r=4; round doors adopt
-          r=5; round adopt doors
-          r=6; round doors adopt
+          r=1; round adopt middle doors
+          r=2; round doors adopt middle
+          r=3; round middle doors adopt
+          r=4; round doors middle adopt
+          r=5; round adopt doors middle
+          r=6; round middle adopt doors
