@@ -1,8 +1,8 @@
 name: fork files
 
 # Throwaway, on its own branch only: two chunked file tests one at a time, on
-# four commits in turn on ONE machine: main and store-doors, each before and
-# after the tests stopped asking the gate while they wait.
+# three commits in turn on ONE machine: main (the old file path) on Persist
+# v63.9.0, the same with Persist at 30acacc5, and store-doors on 30acacc5.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -22,9 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3, 4]
+        run: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,7 +34,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
         timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.97.0
-      - name: build the four
+      - name: build the three
         run: |
           set -o pipefail
           build() {
@@ -45,14 +45,14 @@ jobs:
             test -s "$RUNNER_TEMP/path.txt"
             cp "$(cat "$RUNNER_TEMP/path.txt")" "$RUNNER_TEMP/$1"
           }
-          build mainold c215d18e346a1a5e81c99640dfcc9c9c00dd6924
-          build mainnew 82ee656c359accc3829de6863fcc9127f3be0e8e
-          build doorsold 48d33c0b28c891048bada746d41a988688f80b20
-          build doorsnew 2b13e92294fb16b452a23ec3fc1e3f74344a6f72
+          build A 023c7d2d6ab03da8fe8bb1eb7688db578709159f
+          build C 16593c4cc04a0265dbb5158e1466473347b8fbab
+          build B afcdc0284270fde97cdac3762a72ca02bd52f4d9
           df -h . | tail -1
-      # In three of the six rounds the old one of a pair runs before the new,
-      # in three after it; main and store-doors take turns to begin.
-      - name: six rounds
+      # Round 0 only warms a fresh machine up and is not counted. Then twice
+      # the six orders of three, so each leg runs first, second and last
+      # equally often and follows each other one equally often.
+      - name: twelve rounds
         run: |
           round() {
             for n in "$@"; do
@@ -62,9 +62,12 @@ jobs:
               echo "END $n round $r"
             done
           }
-          r=1; round mainold mainnew doorsold doorsnew
-          r=2; round doorsnew doorsold mainnew mainold
-          r=3; round mainnew mainold doorsnew doorsold
-          r=4; round doorsold doorsnew mainold mainnew
-          r=5; round mainold mainnew doorsnew doorsold
-          r=6; round doorsold doorsnew mainnew mainold
+          r=0; round A C B
+          for half in 0 6; do
+            r=$((half + 1)); round A C B
+            r=$((half + 2)); round B A C
+            r=$((half + 3)); round C B A
+            r=$((half + 4)); round B C A
+            r=$((half + 5)); round A B C
+            r=$((half + 6)); round C A B
+          done
