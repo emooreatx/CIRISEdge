@@ -1,0 +1,69 @@
+name: fork person (Windows)
+
+# Throwaway, on its own branch only: one module of node tests, many times over
+# on Windows, to see how often one of its tests still fails.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-person-windows.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  person:
+    name: person Windows ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.97.0
+      # new: main with the tests' wait. old: main before it, where the
+      # self-only test failed in both steps on Windows; it shows whether this
+      # way of running finds the fault at all.
+      - name: build the two
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            git checkout -q --force "$2"
+            rm -rf target/debug/incremental
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
+          }
+          build old f45ea6937729c1c83edc2e12a0fc97d710b186c9
+          build new fd8ec44fcd156bbce857bb1c6eb2a00d25106167
+      # Ten blocks of five runs of the new and two of the old. In every second
+      # block the calls' tests run beside them, as other tests do in the suite.
+      - name: rounds
+        run: |
+          once() {
+            echo "BEGIN $1 $beside"
+            other=
+            if [ $beside = busy ]; then "../bins/new.exe" mesh::wire::call::tests > ../busy.txt 2>&1 & other=$!; fi
+            RUSTC_BOOTSTRAP=1 "../bins/$1.exe" mesh::node::wire_witness_person:: -Z unstable-options --report-time || true
+            if [ -n "$other" ]; then kill $other 2>/dev/null || true; wait $other 2>/dev/null || true; fi
+            echo "END $1 $beside"
+          }
+          for block in 1 2 3 4 5 6 7 8 9 10; do
+            beside=alone; [ $((block % 2)) = 0 ] && beside=busy
+            once new; once old; once new; once new; once old; once new; once new
+          done
