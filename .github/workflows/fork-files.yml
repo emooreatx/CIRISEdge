@@ -1,8 +1,8 @@
 name: fork files
 
-# Throwaway, on its own branch only: two chunked file tests one at a time, on
-# three commits in turn on ONE machine: main (the old file path) on Persist
-# v63.9.0, the same with Persist at 30acacc5, and store-doors on 30acacc5.
+# Throwaway, on its own branch only: the file tests on main before and after a
+# holder that writes streams is asked for a file's chunks together, in turn on
+# ONE machine: one test at a time, and four at once as the suite runs them.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -24,7 +24,7 @@ jobs:
       matrix:
         run: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,40 +34,66 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
         timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.97.0
-      - name: build the three
+      # old: d347bd52, where the tests' links hand pieces over as frames.
+      # new: 4ed76be0, where they hand them over as streams.
+      # window: 4ed76be0 on the same stream links, with the old window kept by
+      # a switch that is put into the runner's own copy only.
+      - name: build the two
         run: |
           set -o pipefail
           build() {
             git checkout -q --force "$2"
+            if [ "$1" = new ]; then
+              python3 - <<'PY'
+          p = "src/blob/pull.rs"
+          s = open(p).read()
+          old = "                l.streams = stream;\n"
+          assert s.count(old) == 1
+          s = s.replace(old, """                static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                          let kept = *KEPT.get_or_init(|| std::env::var_os("OLD_WINDOW").is_some());
+                          l.streams = stream && !kept;
+          """)
+          open(p, "w").write(s)
+          PY
+              git diff
+            fi
             rm -rf target/debug/incremental
             cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
               | jq -r 'select(.executable != null) | .executable' | tail -1 > "$RUNNER_TEMP/path.txt"
             test -s "$RUNNER_TEMP/path.txt"
             cp "$(cat "$RUNNER_TEMP/path.txt")" "$RUNNER_TEMP/$1"
           }
-          build A 023c7d2d6ab03da8fe8bb1eb7688db578709159f
-          build C 16593c4cc04a0265dbb5158e1466473347b8fbab
-          build B afcdc0284270fde97cdac3762a72ca02bd52f4d9
+          build old d347bd52ba44da3ee87cd98d586f144f992ac6df
+          build new 4ed76be06c4bf04f46832e77b5ebbf03d4ad0633
           df -h . | tail -1
-      # Round 0 only warms a fresh machine up and is not counted. Then twice
-      # the six orders of three, so each leg runs first, second and last
-      # equally often and follows each other one equally often.
-      - name: twelve rounds
+      # Round 0 only warms the machine up. Four at once: the six orders of
+      # three. One at a time: three of the orders, the other three on every
+      # second machine.
+      - name: rounds
         run: |
           round() {
+            kind=$1; shift
             for n in "$@"; do
-              echo "BEGIN $n round $r"
-              RUSTC_BOOTSTRAP=1 "$RUNNER_TEMP/$n" live_receipt_tests::a_chunked_file_reaches_both_devices_of_a_reader \
-                --skip first_answer_is_lost --test-threads=1 -Z unstable-options --report-time --show-output || true
-              echo "END $n round $r"
+              echo "BEGIN $n $kind round $r"
+              unset OLD_WINDOW
+              bin=$n
+              if [ $n = window ]; then export OLD_WINDOW=1; bin=new; fi
+              if [ $kind = four ]; then
+                set -- live_receipt_tests:: --test-threads=4
+              else
+                set -- live_receipt_tests:: --skip first_answer_is_lost --test-threads=1
+              fi
+              RUSTC_BOOTSTRAP=1 "$RUNNER_TEMP/$bin" "$@" -Z unstable-options --report-time --show-output || true
+              echo "END $n $kind round $r"
             done
           }
-          r=0; round A C B
-          for half in 0 6; do
-            r=$((half + 1)); round A C B
-            r=$((half + 2)); round B A C
-            r=$((half + 3)); round C B A
-            r=$((half + 4)); round B C A
-            r=$((half + 5)); round A B C
-            r=$((half + 6)); round C A B
-          done
+          r=0; round four old window new
+          r=1; round four old window new
+          r=2; round four new old window
+          if [ $(( ${{ matrix.run }} % 2 )) = 1 ]; then round alone old window new; else round alone old new window; fi
+          r=3; round four window new old
+          r=4; round four old new window
+          if [ $(( ${{ matrix.run }} % 2 )) = 1 ]; then round alone new old window; else round alone new window old; fi
+          r=5; round four window old new
+          r=6; round four new window old
+          if [ $(( ${{ matrix.run }} % 2 )) = 1 ]; then round alone window new old; else round alone window old new; fi
