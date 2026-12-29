@@ -21,9 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3]
+        run: [1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,9 +42,9 @@ jobs:
             test -s bin.txt
             cp "$(cat bin.txt)" "$RUNNER_TEMP/$1"
           }
-          build main 9430b3f18b044c508cedb96a96ae44c48dd00ac2
-          build 40c51fbd 40c51fbdf3aca604b79aea8ac5c763f4e1340564
-          sha256sum "$RUNNER_TEMP"/main "$RUNNER_TEMP"/40c51fbd
+          build adopt fe5cc7685a9e123382efaf6488d9300842e1ec29
+          build doors fc0c6574127b34876534cb029f89c817097d94a9
+          sha256sum "$RUNNER_TEMP"/adopt "$RUNNER_TEMP"/doors
       # Each round has another order, so that no commit always runs first. The
       # tests whose first answer is lost never end in time; they are left out.
       - name: six rounds
@@ -57,9 +57,9 @@ jobs:
               echo "END $n round $r"
             done
           }
-          r=1; round main 40c51fbd
-          r=2; round 40c51fbd main
-          r=3; round main 40c51fbd
-          r=4; round 40c51fbd main
-          r=5; round main 40c51fbd
-          r=6; round 40c51fbd main
+          r=1; round adopt doors
+          r=2; round doors adopt
+          r=3; round adopt doors
+          r=4; round doors adopt
+          r=5; round adopt doors
+          r=6; round doors adopt
