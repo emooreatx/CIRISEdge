@@ -1,0 +1,70 @@
+name: fork files
+
+# Throwaway, on its own branch only: two chunked file tests one at a time, on
+# four commits in turn on ONE machine: main and store-doors, each before and
+# after the tests stopped asking the gate while they wait.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-files.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  files:
+    name: files ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: the machine
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|MHz'; openssl speed -seconds 2 sha256 2>/dev/null | tail -1
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build the four
+        run: |
+          set -o pipefail
+          build() {
+            git checkout -q --force "$2"
+            rm -rf target/debug/incremental
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tail -1 > "$RUNNER_TEMP/path.txt"
+            test -s "$RUNNER_TEMP/path.txt"
+            cp "$(cat "$RUNNER_TEMP/path.txt")" "$RUNNER_TEMP/$1"
+          }
+          build mainold c215d18e346a1a5e81c99640dfcc9c9c00dd6924
+          build mainnew 82ee656c359accc3829de6863fcc9127f3be0e8e
+          build doorsold 48d33c0b28c891048bada746d41a988688f80b20
+          build doorsnew 2b13e92294fb16b452a23ec3fc1e3f74344a6f72
+          df -h . | tail -1
+      # In three of the six rounds the old one of a pair runs before the new,
+      # in three after it; main and store-doors take turns to begin.
+      - name: six rounds
+        run: |
+          round() {
+            for n in "$@"; do
+              echo "BEGIN $n round $r"
+              RUSTC_BOOTSTRAP=1 "$RUNNER_TEMP/$n" live_receipt_tests::a_chunked_file_reaches_both_devices_of_a_reader \
+                --skip first_answer_is_lost --test-threads=1 -Z unstable-options --report-time --show-output || true
+              echo "END $n round $r"
+            done
+          }
+          r=1; round mainold mainnew doorsold doorsnew
+          r=2; round doorsnew doorsold mainnew mainold
+          r=3; round mainnew mainold doorsnew doorsold
+          r=4; round doorsold doorsnew mainold mainnew
+          r=5; round mainold mainnew doorsnew doorsold
+          r=6; round doorsold doorsnew mainnew mainold
