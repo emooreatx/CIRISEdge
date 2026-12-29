@@ -1,8 +1,9 @@
 name: fork large pictures
 
 # Throwaway, on its own branch only: one call test many times over on Windows,
-# before and after the end learns how late the line is, by turns, with the
-# timer tick as the machine has it. The source is changed in
+# on three commits by turns: before the end learns how late the line is, with
+# that, and with what may be a sound left out of it. The timer tick is as the
+# machine has it. The source is changed in
 # the runner's own copy only: it prints more, and its limits stay as they are.
 on:
   push:
@@ -79,9 +80,28 @@ jobs:
                   println!("NODE {n} {c:?} {:?}", w.nodes[n].wire.call_counters());
               }
           """ + s[i + len(line):]
+          put_at = "    for (n, c) in came.iter().enumerate() {\n        println!(\"NODE {n}"
+          put(put_at, """    println!(
+                  "SOUND sent again by both {}",
+                  crate::call::parts::SOUND_AGAIN.load(std::sync::atomic::Ordering::Relaxed)
+              );
+          """ + put_at)
+          open(path, "w", encoding="utf-8", newline="").write(s)
+
+          path = "src/call/parts.rs"
+          s = open(path, encoding="utf-8", newline="").read()
+          put("            out.push(again(seq, &k.bytes));\n", """            if k.sound {
+                          SOUND_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                      }
+                      out.push(again(seq, &k.bytes));
+          """)
+          s += """
+          /// For the measurement: sounds sent again by every end of the process.
+          pub static SOUND_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+          """
           open(path, "w", encoding="utf-8", newline="").write(s)
           PY
-      - name: build the two
+      - name: build the three
         run: |
           set -o pipefail
           mkdir -p ../bins
@@ -97,7 +117,8 @@ jobs:
           }
           build before 023c7d2d6ab03da8fe8bb1eb7688db578709159f
           build after d347bd52ba44da3ee87cd98d586f144f992ac6df
-      # A hundred of each; which one goes first changes every round.
+          build sound 18c726f80ed42869469487bcfea2c0b5e7411f23
+      # A hundred of each, in the six orders of three by turns.
       - name: rounds
         run: |
           once() {
@@ -106,5 +127,13 @@ jobs:
             echo "END $1 round $r"
           }
           for r in $(seq 100); do
-            if [ $((r % 2)) = 1 ]; then once before; once after; else once after; once before; fi
+            case $((r % 6)) in
+              0) order="before after sound" ;;
+              1) order="sound before after" ;;
+              2) order="after sound before" ;;
+              3) order="sound after before" ;;
+              4) order="before sound after" ;;
+              5) order="after before sound" ;;
+            esac
+            for n in $order; do once $n; done
           done
