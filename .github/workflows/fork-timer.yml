@@ -1,0 +1,109 @@
+name: fork timer
+
+# Throwaway, on its own branch only: one call test many times over on Windows,
+# with the timer tick as it is and at 1 ms by turns. The source is changed in
+# the runner's own copy only: it prints more, and its limits stay as they are.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-timer.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  large:
+    name: timer ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 1e3e68785699abdbfd61f48425806a2a739b5180
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the change for the measurement
+        run: |
+          cat > ../change.py <<'PY'
+          path = "src/mesh/wire/call_tests.rs"
+          s = open(path, encoding="utf-8", newline="").read()
+
+          def put(old, new):
+              global s
+              assert s.count(old) == 1, (old, s.count(old))
+              s = s.replace(old, new)
+
+          start = "async fn large_pictures_come_whole_over_a_line_that_loses() {\n"
+          put(start, start + """    #[cfg(windows)]
+              #[allow(unsafe_code)]
+              if std::env::var_os("TIMER_1MS").is_some() {
+                  #[link(name = "winmm")]
+                  extern "system" {
+                      fn timeBeginPeriod(period: u32) -> u32;
+                  }
+                  // A plain Win32 call, no pointers: the timer tick is 1 ms for this process.
+                  let done = unsafe { timeBeginPeriod(1) };
+                  println!("TIMER raised to 1 ms, answer {done}");
+              }
+              let ticks = std::time::Instant::now();
+              for _ in 0..50 {
+                  tokio::time::sleep(Duration::from_millis(1)).await;
+              }
+              println!("TICK 50 sleeps of 1 ms took {:?}", ticks.elapsed());
+          """)
+          put("    let t0 = std::time::Instant::now();\n    for i in 0..30 * seconds {\n", """    println!(
+                  "START clocks {} {}",
+                  w.nodes[0].clock.now_ms(),
+                  w.nodes[1].clock.now_ms()
+              );
+              let t0 = std::time::Instant::now();
+              for i in 0..30 * seconds {
+          """)
+          put("                    if f.bytes.len() == large {\n", """                    if f.bytes.len() == large {
+                                  println!("LARGE node {n} captured {} late {ms}", f.source_ms);
+          """)
+          call = "    let came = both_ways(&w, 300_000, 20_000, 2).await;\n    for (n, c) in came.iter().enumerate() {\n        let counts = w.nodes[n].wire.call_counters();\n        assert_eq!(\n            (c.large, c.small, c.sounds),\n            (2, 58, 60),\n"
+          i = s.index(call, s.index(start))
+          line = "    let came = both_ways(&w, 300_000, 20_000, 2).await;\n"
+          s = s[:i] + line + """    for (n, c) in came.iter().enumerate() {
+                  println!("NODE {n} {c:?} {:?}", w.nodes[n].wire.call_counters());
+              }
+          """ + s[i + len(line):]
+          open(path, "w", encoding="utf-8", newline="").write(s)
+          PY
+          "$(command -v python3 || command -v python)" ../change.py
+          git diff --stat
+      - name: build
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+            | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../bins/path.txt
+          test -s ../bins/path.txt
+          cp "$(cat ../bins/path.txt)" ../bins/edge.exe
+      # A hundred of each; which one goes first changes every round.
+      - name: rounds
+        run: |
+          once() {
+            echo "BEGIN $1 round $r"
+            unset TIMER_1MS
+            [ $1 = raised ] && export TIMER_1MS=1
+            ../bins/edge.exe large_pictures_come_whole_over_a_line_that_loses --nocapture || true
+            echo "END $1 round $r"
+          }
+          for r in $(seq 100); do
+            if [ $(((r + ${{ matrix.run }}) % 2)) = 1 ]; then once plain; once raised; else once raised; once plain; fi
+          done
