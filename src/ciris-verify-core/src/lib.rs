@@ -1,0 +1,229 @@
+//! # ciris-verify-core
+//!
+//! Core verification logic for CIRISVerify - the hardware-rooted license
+//! verification module for the CIRIS ecosystem.
+//!
+//! ## Architecture
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                    LicenseEngine                             │
+//! │                                                              │
+//! │  ┌──────────────────────────────────────────────────┐      │
+//! │  │   TrustRootValidator  (CC 5.3.4)                  │      │
+//! │  │   each HTTPS host's GenesisBundle → verified      │      │
+//! │  │   against the baked accord holders → one root     │      │
+//! │  │   (highest version; equal-version split = fail)   │      │
+//! │  └──────────────────────────────────────────────────┘      │
+//! │                           │                                  │
+//! │                           ▼                                  │
+//! │  ┌──────────────────────────────────────────────────┐      │
+//! │  │   Licence gate — community until the licensure    │      │
+//! │  │   row path lands (`licensure:{authority}:v1`)     │      │
+//! │  └──────────────────────────────────────────────────┘      │
+//! │                           │                                  │
+//! │                           ▼                                  │
+//! │  ┌──────────────────────────────────────────────────┐      │
+//! │  │              ResponseBuilder                      │      │
+//! │  │    (attestation, mandatory disclosure)           │      │
+//! │  └──────────────────────────────────────────────────┘      │
+//! └─────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! ## Security Properties
+//!
+//! - **Fail-secure**: All errors degrade to MORE restrictive modes
+//! - **Multi-source**: Requires 2-of-3 source agreement
+//! - **Hardware-bound**: Responses signed by hardware-protected keys
+//! - **Mandatory disclosure**: Cannot be suppressed or modified
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![warn(missing_docs)]
+#![warn(clippy::all)]
+#![allow(clippy::pedantic)] // Too strict for production code
+#![allow(clippy::doc_markdown)] // Allow product names without backticks
+#![allow(clippy::missing_errors_doc)] // Error documentation not required
+#![allow(clippy::missing_panics_doc)] // Panic documentation not required
+#![allow(clippy::module_name_repetitions)] // Allow Type in module::Type
+#![allow(clippy::must_use_candidate)] // Not all functions need must_use
+
+#[macro_use]
+extern crate alloc;
+
+/// The `alloc` names every module uses, so a module reads the same with and
+/// without `std` (CIRISVerify#325).
+#[allow(unused_imports)]
+pub(crate) mod prelude {
+    pub(crate) use alloc::borrow::ToOwned;
+    pub(crate) use alloc::boxed::Box;
+    pub(crate) use alloc::collections::{BTreeMap, BTreeSet};
+    pub(crate) use alloc::string::{String, ToString};
+    pub(crate) use alloc::vec::Vec;
+}
+
+/// Accord-holder custody verification — the YubiKey PIV attestation chain the
+/// edition-2 genesis reader's custody gate runs (CIRISVerify#91, CC 4.2.2).
+#[cfg(feature = "std")]
+pub mod accord_custody_attestation;
+/// The constitutional halt latch: pause, fuse, confirm, resume
+/// (CIRISVerify#305, CIRISConstitution#146).
+pub mod accord_halt_latch;
+pub mod announce_policy;
+pub mod app_attest;
+#[cfg(feature = "host")]
+pub mod attest_heartbeat;
+#[cfg(feature = "host")]
+pub mod audit;
+#[cfg(feature = "host")]
+pub mod binary_format;
+#[cfg(feature = "host")]
+pub mod cache;
+/// CC 2.3.2.1 canonical-hash subject codec (#201) — tagged subjects, bare hex rejected.
+pub mod canonical_subject;
+/// CBOR Common Deterministic Encoding, the edition-2 wire encoding (CC 2.6.1, #326).
+pub mod cde;
+/// Does a shipped classification carry policy force? (#238 follow-up) —
+/// every classification states, in the type, whether a consumer may gate on it.
+pub mod classification;
+#[cfg(feature = "host")]
+pub mod config;
+/// Device-attestation chain validation (#199) — Android Key Attestation to a
+/// pinned vendor root. Hardware is a trust signal, never a requirement.
+#[cfg(feature = "host")]
+pub mod device_attestation;
+/// The edition-2 signed row: COSE_Sign1 over deterministic CBOR, composite signature (CC 2.6.1, #326).
+#[cfg(feature = "pqc")]
+pub mod edition2;
+#[cfg(feature = "host")]
+pub mod engine;
+pub mod error;
+pub mod fedcode;
+pub mod federation_provenance;
+#[cfg(feature = "host")]
+pub mod hardware_info;
+#[cfg(feature = "host")]
+pub mod http_client;
+#[cfg(feature = "host")]
+pub mod https;
+#[cfg(feature = "host")]
+pub mod keys;
+pub mod license;
+#[cfg(feature = "host")]
+pub mod manifest_cache;
+#[cfg(all(feature = "host", any(target_os = "android", target_os = "ios")))]
+pub mod mobile_http;
+/// CC 3.1.7 R3 dimension matcher: a wire `dimension` resolved to its registry family (port of CC's `cc_namespace_match.py`).
+pub mod namespace_match;
+#[cfg(feature = "host")]
+pub mod parallel_race;
+pub mod play_integrity;
+#[cfg(feature = "host")]
+pub mod registry;
+#[cfg(feature = "host")]
+pub mod running_build;
+#[cfg(feature = "std")]
+pub mod security;
+/// §19 Holonomic substrate verifiers (CEG 1.0-RC11, CIRISVerify#78) — ALM
+/// capacity authenticity, durable-storage holding claims, WholenessWitness
+/// divergence detection + equivocation, recursive trust bootstrap, A/V chunk
+/// nonces. All
+/// ride the §19.0 binary signed-preimage framing + the PQC-mandatory gate.
+pub mod substrate;
+/// CIRISVerify#202 — compile-time-fenced test-only trust-root / custody
+/// relaxation for the local mesh harness (never in a prod artifact).
+#[cfg(feature = "std")]
+pub mod test_anchor;
+pub mod transparency;
+pub mod transport_binding;
+#[cfg(feature = "host")]
+pub mod tree_verify;
+/// CoTS-shaped constrained trust-anchor store (#227) — anchors resolved by
+/// (purpose, environment) instead of hand-pinned per call site.
+#[cfg(feature = "std")]
+pub mod trust_anchor_store;
+#[cfg(all(feature = "std", feature = "pqc"))]
+pub mod trust_root;
+pub mod types;
+#[cfg(feature = "host")]
+pub mod unified;
+pub mod utc;
+#[cfg(feature = "host")]
+pub mod validation;
+#[cfg(feature = "host")]
+pub mod watchdog;
+
+#[cfg(feature = "host")]
+pub use cache::{CachedLicense, LicenseCache};
+pub use canonical_subject::{
+    canonical_subject, canonical_subject_from_triple, classify_subject, parse_canonical_subject,
+    require_canonical_subject, SubjectError, SubjectKind, CANONICAL_SUBJECT_ALG,
+    CANONICAL_SUBJECT_PREFIX,
+};
+pub use ciris_crypto::constant_time_eq;
+#[cfg(feature = "host")]
+pub use config::VerifyConfig;
+#[cfg(feature = "host")]
+pub use engine::LicenseEngine;
+pub use error::VerifyError;
+#[cfg(feature = "host")]
+pub use keys::{
+    derive_symmetric_key, derive_transport_identity, DERIVED_KEY_LEN, TRANSPORT_SEED_LEN,
+};
+pub use license::{LicenseDetails, LicenseStatus, LicenseType};
+#[cfg(feature = "host")]
+pub use security::file_integrity::{
+    check_available as check_available_agent_integrity, check_full as check_agent_integrity,
+    check_spot as spot_check_agent_integrity, generate_manifest, load_manifest,
+    FileIntegrityResult, FileManifest,
+};
+#[cfg(feature = "host")]
+pub use security::{IntegrityChecker, IntegrityStatus};
+pub use transparency::{
+    hash_leaf, hash_node, verify_consistency, verify_inclusion, ConsistencyProof, MerkleProof,
+    ProofChain, SignedTreeHead, TransparencyEntry, TransparencyError, TransparencyLeaf,
+    TransparencyStore, TrustedWitness, WitnessConsistencyProof, WitnessSignature,
+};
+#[cfg(feature = "std")]
+pub use transparency::{InMemoryTransparencyStore, TransparencyLog};
+#[cfg(feature = "host")]
+pub use types::{AttestationProof, LicenseStatusResponse};
+pub use types::{
+    BinaryIntegrityStatus, CapabilityCheckRequest, CapabilityCheckResponse, EnforcementAction,
+    LicenseStatusRequest, MandatoryDisclosure, RuntimeValidation, RuntimeViolation,
+    ShutdownDirective, ShutdownType, ViolationSeverity,
+};
+#[cfg(feature = "host")]
+pub use watchdog::ShutdownWatchdog;
+
+// Audit trail verification
+#[cfg(feature = "host")]
+pub use audit::{
+    read_audit_from_jsonl, read_audit_from_sqlite, verify_audit_database, verify_audit_full,
+    verify_audit_json, verify_audit_jsonl, AuditEntry, AuditVerificationResult, AuditVerifier,
+    ChainSummary,
+};
+#[cfg(feature = "host")]
+pub use registry::{
+    compute_ed25519_fingerprint, compute_self_hash, current_target, verify_self_against_manifest,
+    BinaryManifest, BuildRecord, FileManifest as RegistryManifest, KeyVerificationResponse,
+    RegistryClient,
+};
+#[cfg(feature = "host")]
+pub use tree_verify::{
+    verify_tree, FailedFile, FailedFileKind, TreeVerifyRequest, TreeVerifyResult,
+};
+#[cfg(feature = "host")]
+pub use unified::{
+    FullAttestationRequest, FullAttestationResult, IntegrityCheckResult, PythonIntegrityResult,
+    PythonModuleHashes, SourceCheckResult, UnifiedAttestationEngine,
+};
+
+// Manifest cache for offline L1 verification
+#[cfg(feature = "host")]
+pub use manifest_cache::{
+    load_and_verify as load_manifest_cache, BuildRecordCache, CacheLoadResult, SignedManifestCache,
+};
+
+// Hardware information and limitations
+#[cfg(feature = "host")]
+pub use hardware_info::{HardwareInfo, HardwareLimitation, SecurityAdvisory};

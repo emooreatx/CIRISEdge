@@ -1,0 +1,177 @@
+[package]
+name = "ciris-keyring"
+description = "Cross-platform hardware keyring with signing support for CIRISVerify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# v8.0.0 (CIRISVerify#141): `tpm-plugin` is now a DEFAULT feature — the keyring's
+# only TPM backend is the runtime-loaded `dlopen` plugin; the link-time `tpm`
+# (tss-esapi) backend was DELETED. So the default build carries zero tss-esapi /
+# libtss2 on every target (incl. musl + the wheel) and reaches TPM purely at
+# runtime where the plugin .so + a device exist.
+default = ["software", "fs", "keyring-storage", "tpm-plugin"]
+software = []
+# Filesystem-backed custody (verify 23.1.0). Path discovery (`dirs`), every
+# file-backed signer (seed files, the sealed Ed25519 / ML-DSA-65 signers, the
+# USB-wrapped ML-DSA key, `local_seed`), the storage tiers and their factory
+# (`SoftwareSecureBlobStorage`, `create_platform_storage`, the legacy-key
+# archive / restore helpers), the platform signer factory
+# (`get_platform_signer`, `create_hardware_signer`, `create_software_signer`)
+# and the platform hardware backends. Without it the crate is the slim profile
+# for browser and UEFI WASM nodes (CIRISServer FSD/WASM_NODE.md): the signer
+# traits, the in-memory software signers from caller-supplied seeds, the custody
+# types and the `hw_token` taxonomy, building for `wasm32-unknown-unknown` with
+# no wasm-bindgen. Every feature that needs files implies `fs`.
+fs = ["software", "dep:dirs"]
+android = ["jni", "fs"]
+ios = ["fs"]
+# Runtime-loaded TPM backend (CIRISVerify#130/#141): dlopen `libciris_tpm_plugin.so`
+# (seal/unseal + signer + quote over a versioned C ABI) instead of link-binding
+# tss-esapi. Pure-Rust dlopen (`libloading`); builds on EVERY target. TPM is
+# opportunistic where the plugin .so + a device exist at runtime, else the
+# software fallback. This is the keyring's sole TPM backend as of v8.0.0.
+tpm-plugin = ["fs", "dep:libloading"]
+# YubiKey / PKCS#11 hardware-token user-identity signer (CIRISVerify#80).
+# Real cryptoki C_Sign behind a physical token; off by default (needs a token).
+pkcs11 = ["fs", "dep:cryptoki"]
+tpm-windows = ["fs", "windows"]  # Experimental: Windows native TPM via Platform Crypto Provider
+keyring-storage = ["fs", "dep:keyring"]
+# Post-quantum cryptography: enables ML-DSA-65 software signer + PqcSigner trait.
+# Used by CIRISPersist's cold-path PQC fill-in flow (federation_keys etc.) so
+# downstream consumers don't reach into the ml-dsa crate directly.
+pqc-ml-dsa = ["ciris-crypto/pqc-ml-dsa", "ciris-crypto/ed25519", "ciris-crypto/composite", "ciris-crypto/self-enc", "ciris-crypto/hybrid-kex"]
+# FSD-009 §5–§6: the slot of the hardened link (`link_slot`): one stored state
+# for each pair of devices, written by the durable store call of the tier the
+# keyring selected, behind an exclusive lock on its directory. Draws every
+# fresh string and trade half from the health-latched RNG (`random`, already
+# on in the base ciris-crypto dependency).
+link = ["fs", "ciris-crypto/link", "ciris-crypto/transit", "dep:zeroize"]
+
+[dependencies]
+async-trait.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde = { workspace = true, features = ["derive"] }
+# Common (all targets): the USB-wrapped ML-DSA blob (usb_wrapped_mldsa65, gated on
+# pqc-ml-dsa which builds on every platform) serializes its blob as JSON. Was
+# previously Linux/Windows-only (TPM/pkcs11 StorageDescriptor) — promoted here.
+serde_json.workspace = true
+p256 = { workspace = true }
+ed25519-dalek.workspace = true
+rand_core = { workspace = true, features = ["getrandom"] }
+# pkcs11 (cryptoki) builds on ALL targets for feature parity (CIRISVerify#80
+# follow-up — so the wheel/FFI can carry `default = ["pkcs11"]` uniformly across
+# linux/macos/windows/android/ios; coordinated with the ciris-server cut). cryptoki
+# is libloading-based (no PKCS#11 .so linked at build, cryptoki-sys ships
+# pre-generated bindings → no libclang) so it cross-compiles; the backend is simply
+# unavailable at runtime on a target with no token (`open_pkcs11` errors honestly).
+# Was Linux/Windows-only — promoted here. NB this is NOT TPM (tss-esapi stays gated).
+cryptoki = { version = "0.12", optional = true }
+
+# Runtime dlopen of the TPM plugin (#130, `tpm-plugin` feature). Pure-Rust
+# (no C link); builds on every target incl. musl, so the keyring carries no
+# tss-esapi link dependency.
+libloading = { version = "0.8", optional = true }
+
+# Cross-platform data directories for key persistence.
+# v6 (windows-sys 0.59 → windows-targets raw-dylib) — the old dirs 5 →
+# windows-sys 0.48 → windows-targets 0.48.5 chain bundles versioned .lib
+# files keyed to standard triples and fails to link on the Tier-3
+# x86_64-win7-windows-msvc target (CIRISVerify#67 LNK1181). Only uses
+# data_local_dir()/home_dir(), unchanged across the major bump.
+dirs = { version = "6", optional = true }
+
+# Cryptographic primitives for secure blob storage. Randomness is
+# `rand_core::OsRng` (above) and, for key material, `ciris_crypto::random::fill`
+# behind the RNG health latch; the `rand` crate is not a dependency (23.1.0).
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+# Wipes a slot's stored state once loaded (`link` only).
+zeroize = { workspace = true, optional = true }
+
+# Hex encoding for fingerprints
+hex = "0.4"
+base64 = { workspace = true }
+
+# Cross-platform keyring for key storage (macOS Keychain, Windows Credential Manager, Linux Secret Service)
+keyring = { version = "3", optional = true }
+
+# CIRIS cryptographic primitives — gated behind pqc-ml-dsa so the existing
+# default ciris-keyring build doesn't pull in ml-dsa.
+# NON-optional, deliberately (CIRISVerify#207 item 6). The keyring mints key
+# SEEDS, and #74's "no weak key is ever produced" invariant lives in
+# `ciris_crypto::random::fill` — the SP 800-90B health latch. Gating that
+# behind an optional feature meant the default keyring build drew raw `OsRng`
+# and the invariant simply did not hold for sealed federation keys.
+#
+# The base dependency is the `random` feature only, which is `[]` plus the
+# `rand_core` this crate already pulls — so the light default stays light. The
+# heavier PQC surface is still feature-gated below.
+ciris-crypto = { path = "../ciris-crypto", version = "27", default-features = false, features = ["random"] }
+
+# getrandom 0.2 (under rand_core 0.6) has no default backend on
+# wasm32-unknown-unknown and refuses to compile there. `custom` lets the final
+# binary register one with `getrandom::register_custom_getrandom!` (for a WASM
+# node, `ciris-host-abi`); no wasm-bindgen / `js`. getrandom 0.3+ in the same
+# graph takes `--cfg getrandom_backend="custom"` from the final build instead.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
+
+# Platform-specific
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", optional = true }
+# Tokio for blocking on async hardware operations in sync context
+tokio = { version = "1.41", features = ["rt"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# fcntl(F_FULLFSYNC) for the durable store (FSD-009 §5.2).
+libc = "0.2"
+security-framework = "2.9"
+security-framework-sys = "2.9"
+core-foundation = "0.9"
+core-foundation-sys = "0.8"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"
+
+# NB (v8.0.0, CIRISVerify#141): the link-time `tss-esapi` TPM dependency was
+# DELETED here. The keyring no longer link-binds tss2 on ANY target — TPM is
+# reached purely at runtime by `dlopen`ing `ciris-tpm-plugin` (the `tpm-plugin`
+# feature, default-on). This is what makes the keyring build + load everywhere
+# (musl, the wheel, cross) with zero libtss2 DT_NEEDED.
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# fcntl(F_FULLFSYNC) for the durable store (FSD-009 §5.2).
+libc = "0.2"
+security-framework = "2.9"
+security-framework-sys = "2.9"
+core-foundation = "0.9"
+core-foundation-sys = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# `winbase`: MoveFileExW with MOVEFILE_WRITE_THROUGH for the durable store
+# (FSD-009 §5.2).
+winapi = { version = "0.3", features = ["wincred", "winbase"] }
+# Windows NCrypt API for TPM via Platform Crypto Provider (experimental)
+windows = { version = "0.58", features = [
+    "Win32_Security_Cryptography",
+    "Win32_Foundation",
+], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = "3"
+criterion.workspace = true
+# serde_json now a common dependency (above) — used by usb_wrapped_mldsa65 on
+# every platform — so it no longer needs a separate dev-dependency declaration.
+
+[[bench]]
+name = "storage_descriptor"
+required-features = ["fs"]
+harness = false

@@ -1,0 +1,102 @@
+[package]
+name = "ciris-verify-ffi"
+description = "C FFI interface for CIRISVerify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+# rlib (CIRISVerify#187): additive — the standalone `cdylib`
+# (`libciris_verify_ffi.so`) + `staticlib` outputs are unchanged; the rlib lets
+# a same-process Rust consumer (ciris-server's one-wheel re-host, CIRISServer#232)
+# depend on this crate and force-export its `#[no_mangle] extern "C"` symbols into
+# `ciris_server._native.so`, so the agent drops its standalone `ciris-verify` pin
+# (kills the v9.0.0-vs-v5.1.3 skew, CIRISAgent#917). Same mechanism persist/edge use.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["secp256k1", "key-grant", "hybrid-kex"]
+# v4.7.0+ (CIRISVerify#50): wheel surface for v4.6.0 hybrid X25519 + ML-KEM-768
+# KEX — Python wheel consumers reach `ciris_crypto::hybrid_kex` through
+# `wheel_hybrid_kex.rs`'s FFI fn. Always-on by default so the wheel
+# surface is unconditionally available.
+hybrid-kex = ["ciris-crypto/hybrid-kex"]
+android = ["ciris-verify-core/android"]
+ios = ["ciris-verify-core/ios"]
+# Runtime-loaded TPM backend (CIRISVerify#141) — the keyring's sole TPM backend,
+# dlopen'd, no libtss2 DT_NEEDED. Default-on via the keyring as of v8.0.0; named
+# here for explicit control.
+tpm-plugin = ["ciris-verify-core/tpm-plugin"]
+tpm-windows = ["ciris-verify-core/tpm-windows"]  # Experimental: Windows native TPM
+secp256k1 = ["ciris-crypto/secp256k1"]  # EVM wallet signing support
+# v4.7.0+ (CIRISVerify#50): wheel surface for the v4.4.0 key_grant
+# HPKE-shape wrap/unwrap primitive — Python wheel consumers reach
+# `ciris_crypto::key_grant::{wrap_dek_for_recipient, unwrap_dek}`
+# through `wheel_key_grant.rs`'s 2 FFI fns. Always-on by default so
+# the wheel surface is unconditionally available; can be turned off
+# for size-constrained mobile builds that don't ship the media tier.
+key-grant = ["ciris-crypto/key-grant"]
+# CIRISVerify#202 — forward the TEST-ONLY trust-root override to core.
+# The harness/mesh-repro wheel enables this; the PRODUCTION wheel (release.yml /
+# PyPI) MUST NOT. Probe the shipped artifact with the always-present
+# `ciris_verify_test_anchor_compiled_in()` (must return 0 for prod). NEVER default.
+test-anchor = ["ciris-verify-core/test-anchor"]
+
+[dependencies]
+ciris-verify-core = { workspace = true, features = ["std", "host", "pqc"] }
+# pqc-ml-dsa enables the keyring's `self_enc_keys` custody capability
+# (SelfEncKeys), the by-alias content-enc surface for the wheel (#183).
+ciris-keyring = { workspace = true, features = ["pqc-ml-dsa"] }
+# self-enc (#151): deterministic self content-encryption keypair derivation
+# (X25519 + ML-KEM-768) exposed on the wheel via `wheel_self_enc` — always on.
+ciris-crypto = { workspace = true, features = ["std", "ecdsa-p256", "ed25519", "secp256k1", "random", "self-enc"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+base64.workspace = true
+libc = "0.2"
+hex.workspace = true
+ed25519-dalek = { workspace = true }
+# v6 drops the windows-sys 0.48 → windows-targets 0.48.5 chain that fails to
+# link on the Tier-3 x86_64-win7-windows-msvc target (CIRISVerify#67).
+dirs = "6"
+sha2.workspace = true
+rand.workspace = true
+
+# Encryption API (v1.6.0)
+aes-gcm = "0.10"
+hkdf = "0.12"
+
+# Constructor for early initialization (macOS/iOS)
+
+# For mobile targets
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+android_logger = "0.13"
+log = "0.4"
+tracing-log = "0.2"
+# Blocking HTTP client with rustls (ring backend works on Android)
+ureq = { version = "2.9", default-features = false, features = ["tls", "json"] }
+# Bundled Mozilla CA certs (native-certs doesn't work on Android)
+webpki-roots = { workspace = true }
+# Force ring backend for rustls (aws-lc-rs has Android issues)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+oslog = "0.2"
+log = "0.4"
+# Blocking HTTP client with rustls (same pattern as Android — bypasses tokio)
+ureq = { version = "2.9", default-features = false, features = ["tls", "json"] }
+# Bundled Mozilla CA certs (rustls-native-certs may not find iOS system certs)
+webpki-roots = { workspace = true }
+# Force ring backend for rustls (consistent with Android)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+# Seal a temp identity seed for the by-alias self-enc custody FFI tests (#183).
+tempfile = "3"

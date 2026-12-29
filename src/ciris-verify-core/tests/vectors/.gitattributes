@@ -1,0 +1,6 @@
+# Vectors are pinned by SHA-256 or replayed byte for byte; a CRLF checkout must not change them.
+*.json text eol=lf
+*.tsv text eol=lf
+*.txt text eol=lf
+*.cddl text eol=lf
+*.py text eol=lf
