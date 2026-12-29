@@ -1,0 +1,86 @@
+name: fork calls (macOS)
+
+# Throwaway, on its own branch only: the call tests on three commits in turn on
+# ONE machine, again and again, to see on which of them sound is lost. Taken
+# out with the branch when the question is answered.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-calls-macos.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  calls:
+    name: calls macOS ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    runs-on: macos-latest
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: install libsqlite3-dev (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      # before: main without the gauge fix; after: main with it; doors: store-doors.
+      - name: build the three
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            git checkout -q --force "$2"
+            rm -rf target/debug/incremental
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
+          }
+          build before b549a8a826ba989cf250879017d46e9838e8ea27
+          build after 3a51f966e6fb39a9a6557f13bced3fe184007c77
+          build doors fac539b5f8be050a20887d49ae2c929aa4e7c941
+          ls -l ../bins; df -h . | tail -1
+      # Four times the six orders of three. In the full suite the last file
+      # test still runs while the first call tests do: in the first and third
+      # six it runs beside them here too, in the other two the calls are alone.
+      # The perl line says when the machine stood still (nothing else runs it).
+      - name: rounds
+        run: |
+          perl -MTime::HiRes=time,sleep -e '$|=1; $l=time; while(1){ sleep 0.05; $n=time; printf("STALL %.0f ms ending %.3f\n", ($n-$l)*1000, $n) if $n-$l > 0.3; $l=$n }' &
+          watch=$!
+          r=0
+          round() {
+            r=$((r + 1))
+            for n in "$@"; do
+              echo "BEGIN $n round $r $beside"
+              file=; [ $beside = file ] && file=live_receipt_tests::a_one_blob_file_reaches_the_writers_second_device_and_the_reader_when_the_first_answer_is_lost
+              RUSTC_BOOTSTRAP=1 "../bins/$n.exe" mesh::wire::call::tests $file -Z unstable-options --report-time --show-output || true
+              echo "END $n round $r"
+            done
+          }
+          for beside in file alone file alone; do
+            round before after doors
+            round doors before after
+            round after doors before
+            round doors after before
+            round before doors after
+            round after before doors
+          done
+          kill $watch
