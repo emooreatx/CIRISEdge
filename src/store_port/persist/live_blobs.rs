@@ -1076,6 +1076,7 @@ async fn private_pair(seed: u8) -> PrivatePair {
     let wid = counted_widening(
         &ra.pen,
         &Change {
+            further_heads: &[],
             kind: GroupKind::Community,
             group: &group,
             member: &rb.pen.iss,
