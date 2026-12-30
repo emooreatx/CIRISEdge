@@ -149,6 +149,9 @@ jobs:
                "        if let Some(SelectorAction::Subscribe { parent, .. }) = &act {\n"
                "            crate::call::api::watched::note(now, &format!(\"{:?}\", self.me), &s.0, &format!(\"MOVE to {parent:?} {seen}\"));\n"
                "            tracing::debug!(\n                target: \"ciris_edge::rxmove\",\n                me = %self.me,\n                stream = %super::stream_label(s),\n                to = %parent,\n"),
+              ("    /// Every stream this node receives, with its chosen parents.\n    #[must_use]\n    pub fn parents(&self) -> Vec<AlmParents> {\n",
+               "    /// For a measurement: every received stream.\n    pub fn watched(&self, now: u64) -> Vec<(StreamId, String)> {\n        self.st.watched(now)\n    }\n\n"
+               "    /// Every stream this node receives, with its chosen parents.\n    #[must_use]\n    pub fn parents(&self) -> Vec<AlmParents> {\n"),
               ("    fn receiver_move(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {\n",
                '''    fn receiver_move(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {
                   self.receiver_move_inner(s, now)
@@ -201,7 +204,7 @@ jobs:
       - name: build
         run: |
           set -o pipefail
-          cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+          cargo test --locked --lib --no-run --message-format=json-render-diagnostics --features "transport-reticulum mesh-harness test-anchor" \
             | jq -r 'select(.executable != null) | .executable' | tail -1 > "$RUNNER_TEMP/path.txt"
           test -s "$RUNNER_TEMP/path.txt"
       - name: a hundred runs
