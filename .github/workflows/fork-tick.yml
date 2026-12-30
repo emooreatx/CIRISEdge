@@ -1,0 +1,76 @@
+name: fork tick
+
+# Throwaway: does a function that Windows calls at a program's start raise the
+# timer for a cargo test process and for the processes it starts?
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-tick.yml"]
+permissions:
+  contents: read
+jobs:
+  tick:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - run: |
+          mkdir -p t/src; cd t
+          printf '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+          cat > src/lib.rs <<'R'
+          #![deny(unsafe_code)]
+          #[cfg(test)]
+          mod tests {
+              fn ticks() -> std::time::Duration {
+                  let t = std::time::Instant::now();
+                  let (tx, rx) = std::sync::mpsc::channel::<()>();
+                  for _ in 0..50 { let _ = rx.recv_timeout(std::time::Duration::from_millis(1)); }
+                  drop(tx);
+                  t.elapsed()
+              }
+              #[test]
+              fn child() { println!("TICK child {:?}", ticks()); }
+              #[test]
+              fn parent() {
+                  println!("TICK parent {:?}", ticks());
+                  let me = std::env::current_exe().unwrap();
+                  let o = std::process::Command::new(me).args(["tests::child", "--exact", "--nocapture"]).output().unwrap();
+                  println!("{}", String::from_utf8_lossy(&o.stdout));
+              }
+          }
+          R
+          cat >> src/lib.rs <<'R'
+
+          /// Only in this runner's copy: with TIMER_1MS=1 the timer of this process,
+          /// and of the test processes it starts, wakes every millisecond.
+          #[cfg(all(windows, test))]
+          #[allow(unsafe_code)]
+          mod finer_timer {
+              #[link(name = "winmm")]
+              extern "system" {
+                  fn timeBeginPeriod(period: u32) -> u32;
+              }
+              extern "C" fn at_start() {
+                  let Some(said) = std::env::var_os("TIMER_1MS").filter(|v| !v.is_empty()) else {
+                      return;
+                  };
+                  // A plain Win32 call, no pointers.
+                  let answer = unsafe { timeBeginPeriod(1) };
+                  if said == "1" {
+                      println!("TIMER raised to 1 ms, answer {answer}");
+                      std::env::set_var("TIMER_1MS", "child");
+                  }
+              }
+              #[used]
+              #[link_section = ".CRT$XCU"]
+              static AT_START: extern "C" fn() = at_start;
+          }
+          R
+          cargo test --no-run
+          echo "== as it is"; TIMER_1MS= cargo test -- parent --nocapture
+          echo "== raised"; TIMER_1MS=1 cargo test -- parent --nocapture
