@@ -3,7 +3,10 @@ name: fork repeat
 # Throwaway, on its own branch only: the starved file tests before (old8, and
 # old1 with one chunk asked of a holder at once) and after (new8) a quiet want
 # whose stream is open is no longer asked again, by turns on ONE machine: four
-# tests at once in one process ("four"), and in four processes ("apart").
+# tests at once in one process ("four"), and in four processes ("apart"). The
+# tests' line hands pieces over one by one and never said that a stream is open,
+# as a node's reader does: in the runner's own copy it now does, from a stream's
+# first piece to its last.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -93,6 +96,31 @@ jobs:
           s = s.replace(end, end + """    println!("HOLDER {run}: {}; {:?}", NAMES[from], tally(&nodes[from]));
           """)
           open(t, "w").write(s)
+          t = "src/mesh/wire/blob/tests.rs"
+          if "fn stream_open" in open("src/mesh/wire/blob.rs").read():
+              put(t, [("""            r.to.on_stream_piece(link, from, tag, offset, total, bytes.to_vec())
+                          .await;
+          """, """            let key = (Arc::as_ptr(&r.to) as usize, from.clone(), tag);
+                      let end = usize::try_from(offset).unwrap() + bytes.len();
+                      {
+                          let mut g = OPEN.lock().unwrap();
+                          let open = g.get_or_insert_with(HashMap::new);
+                          if !open.contains_key(&key) {
+                              // Not those of a room that is gone, at the same address.
+                              open.retain(|_, (w, _)| w.strong_count() > 0);
+                              open.insert(key.clone(), (Arc::downgrade(&r.to), r.to.stream_open(&from, tag)));
+                          }
+                      }
+                      let took = r.to.on_stream_piece(link, from, tag, offset, total, bytes.to_vec())
+                          .await;
+                      if !took || end >= usize::try_from(total).unwrap() {
+                          drop(OPEN.lock().unwrap().as_mut().and_then(|o| o.remove(&key)));
+                      }
+          """),
+                      ("/// A frame of the pump arrives: a piece on a stream when `streams`.\n",
+                       "/// The piece streams being read, by reader, sender and tag.\n"
+                       "static OPEN: Mutex<Option<HashMap<(usize, PeerRef, u32), (std::sync::Weak<BlobWire>, StreamOpen)>>> = Mutex::new(None);\n\n"
+                       "/// A frame of the pump arrives: a piece on a stream when `streams`.\n")])
           PY
           build() {
             git checkout -q --force "$2"
