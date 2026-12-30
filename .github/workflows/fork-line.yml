@@ -1,0 +1,264 @@
+name: fork line
+
+# Throwaway, on its own branch only: whether the first large picture is missing
+# on Windows for the test's own line or for Edge's timers. Main c422e396 in three
+# arms, by turns, on three Windows machines, with the seeds of fork-share.yml:
+# "plain" as it is; "line" with the machine's timer as it is and only the line's
+# hand-out precise; "tick" with a timer that wakes every millisecond. All print
+# how late the line hands out. Changed in the runner's own copy only.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-line.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  large:
+    name: line ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { run: 31, os: windows-latest }
+          - { run: 32, os: windows-latest }
+          - { run: 33, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the change for the measurement
+        run: |
+          cat > ../change.py <<'PY'
+          path = "src/mesh/wire/call_tests.rs"
+          s = open(path, encoding="utf-8", newline="").read()
+
+          def put(old, new):
+              global s
+              assert s.count(old) == 1, (old, s.count(old))
+              s = s.replace(old, new)
+
+          start = "async fn large_pictures_come_whole_over_a_line_that_loses() {\n"
+          put(start, start + """    #[cfg(windows)]
+              #[allow(unsafe_code)]
+              if std::env::var_os("TIMER_1MS").is_some() {
+                  #[link(name = "winmm")]
+                  extern "system" {
+                      fn timeBeginPeriod(period: u32) -> u32;
+                  }
+                  // A plain Win32 call, no pointers: the timer tick is 1 ms for this process.
+                  let done = unsafe { timeBeginPeriod(1) };
+                  println!("TIMER raised to 1 ms, answer {done}");
+              }
+              let ticks = std::time::Instant::now();
+              for _ in 0..50 {
+                  tokio::time::sleep(Duration::from_millis(1)).await;
+              }
+              println!("TICK 50 sleeps of 1 ms took {:?}", ticks.elapsed());
+          """)
+          put("    let t0 = std::time::Instant::now();\n    for i in 0..30 * seconds {\n", """    println!(
+                  "START clocks {} {}",
+                  w.nodes[0].clock.now_ms(),
+                  w.nodes[1].clock.now_ms()
+              );
+              let t0 = std::time::Instant::now();
+              for i in 0..30 * seconds {
+          """)
+          put("                let ms = clock.now_ms().saturating_sub(f.source_ms);\n", """                let ms = clock.now_ms().saturating_sub(f.source_ms);
+                          if ms > 200 {
+                              println!("LATE node {n} bytes {} captured {} late {ms}", f.bytes.len(), f.source_ms);
+                          }
+          """)
+          put("                    if f.bytes.len() == large {\n", """                    if f.bytes.len() == large {
+                                  println!("LARGE node {n} captured {} late {ms}", f.source_ms);
+          """)
+          if "NET_SEED" not in s:
+              put("        let net = MemNet::new(1);\n", """        let net = MemNet::new(std::env::var("NET_SEED").map_or(1, |v| v.parse().unwrap()));
+          """)
+          line = "    let came = both_ways(&w, 300_000, 20_000, 2).await;\n"
+          i = s.index(line, s.index(start))
+          s = s[:i] + line + """    let mut late = crate::call::parts::LINE_LATE.lock().unwrap().clone();
+              late.sort_unstable();
+              let at = |p: usize| late[(late.len() - 1) * p / 100];
+              println!("HANDOUT {} late us {} {} {} {}", late.len(), at(10), at(50), at(90), at(99));
+              for (n, c) in came.iter().enumerate() {
+                  println!("NODE {n} {c:?} {:?}", w.nodes[n].wire.call_counters());
+              }
+          """ + s[i + len(line):]
+          put("                        println!(\"LARGE", """                        if c.large == 0 {
+                                      println!("FIRST node {n} here {:?} there {:?}", wire.call_counters(), far.call_counters());
+                                  }
+                                  println!("LARGE""")
+          put("        let sound = tracks[1 - n].0;\n", "        let sound = tracks[1 - n].0;\n        let far = w.nodes[1 - n].wire.clone();\n")
+          put("    for i in 0..30 * seconds {\n        before(i);\n", """    for i in 0..30 * seconds {
+                  before(i);
+                  if i == 29 {
+                      for n in 0..2 {
+                          println!("MIDDLE node {n} here {:?} there {:?}", w.nodes[n].wire.call_counters(), w.nodes[1 - n].wire.call_counters());
+                      }
+                  }
+          """)
+          open(path, "w", encoding="utf-8", newline="").write(s)
+
+          path = "src/call/parts.rs"
+          s = open(path, encoding="utf-8", newline="").read()
+          put("    room: Option<usize>,\n}\n", "    room: Option<usize>,\n    /// When the first datagram went.\n    w_first: Option<u64>,\n}\n")
+          put("        let most = (self.bytes / 2).clamp(AGAIN_LEAST, AGAIN_BURST) * AGAIN_SHARE;\n", """        static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                  let wide = *WIDE.get_or_init(|| std::env::var_os("SHARE_WIDE").is_some());
+                  let first = *self.w_first.get_or_insert(now_ms);
+                  let least = if wide && now_ms.saturating_sub(first) < 1_000 {
+                      AGAIN_BURST
+                  } else {
+                      AGAIN_LEAST
+                  };
+                  let most = (self.bytes / 2).clamp(least, AGAIN_BURST) * AGAIN_SHARE;
+          """)
+          put("    lost: u64,\n    repaired: u64,\n", """    lost: u64,
+              repaired: u64,
+              /// Repeats of what was there or is no longer waited for; of those asked for,
+              /// how many came by themselves before a repeat; and how many after it. Of the
+              /// second: it was not known whose they were, surely no sound, may be a sound,
+              /// and nothing had been late when it was asked for.
+              pub w_said: [u64; 7],
+          """)
+          put("            if let Some(m) = self.missing.remove(&at) {\n", """            if !self.missing.contains_key(&at) {
+                          self.w_said[2] += 1;
+                      }
+                      if let Some(m) = self.missing.remove(&at) {
+                          if m.asks > 0 {
+                              self.w_said[1] += 1;
+                              self.w_said[if m.maybe { 3 } else if m.within { 4 } else { 5 }] += 1;
+                              self.w_said[6] += u64::from(m.w_late == 0);
+                          }
+          """)
+          put("            if let Some(m) = self.missing.remove(&Self::unwrap(newest, seq)) {\n", """            if !self.missing.contains_key(&Self::unwrap(newest, seq)) {
+                          self.w_said[0] += 1;
+                      }
+                      if let Some(m) = self.missing.remove(&Self::unwrap(newest, seq)) {
+          """)
+          put("    asks: u8,\n", "    asks: u8,\n    /// How late one had come of late when it was first asked for.\n    w_late: u64,\n")
+          put("            asks: 0,\n", "            asks: 0,\n            w_late: 0,\n")
+          put("        let lost = &mut self.lost;\n", "        let late_now = self.late_ms;\n        let lost = &mut self.lost;\n")
+          put("                m.asked_ms = Some(now_ms);\n", "                if m.asks == 0 {\n                    m.w_late = late_now;\n                }\n                m.asked_ms = Some(now_ms);\n")
+          s += """
+          /// For a measurement: how late the line of the test hands out, in microseconds.
+          pub static LINE_LATE: std::sync::Mutex<Vec<u128>> = std::sync::Mutex::new(Vec::new());
+          """
+          open(path, "w", encoding="utf-8", newline="").write(s)
+
+          path = "src/mesh/link/mem/datagram.rs"
+          s = open(path, encoding="utf-8", newline="").read()
+          put("pub(super) async fn run(shared: Arc<Shared>, node: Arc<DgNode>) {\n", """pub(super) async fn run(shared: Arc<Shared>, node: Arc<DgNode>) {
+              if std::env::var_os("LINE_PRECISE").is_some() {
+                  // A thread of its own, which the runtime's timer has no part in: std's sleep
+                  // uses a high-resolution timer on Windows.
+                  let runtime = tokio::runtime::Handle::current();
+                  std::thread::spawn(move || {
+                      let _in = runtime.enter();
+                      loop {
+                          let next = lock(&node.heap).peek().map(|r| r.0.at);
+                          let now = Instant::now();
+                          let most = Duration::from_micros(500);
+                          match next {
+                              Some(at) if at <= now => hand_out(&shared, &node, now),
+                              Some(at) => std::thread::sleep((at - now).min(most)),
+                              None => std::thread::sleep(most),
+                          }
+                      }
+                  });
+                  return std::future::pending().await;
+              }
+          """)
+          put("            let Some(p) = due else { break };\n            deliver(&shared, &node, p);\n", """            let Some(p) = due else { break };
+                      noted(now, p.at);
+                      deliver(&shared, &node, p);
+          """)
+          put("fn deliver(shared: &Shared, node: &DgNode, p: Pending) {\n", """fn noted(now: Instant, at: Instant) {
+              crate::call::parts::LINE_LATE
+                  .lock()
+                  .unwrap()
+                  .push(now.saturating_duration_since(at).as_micros());
+          }
+
+          fn hand_out(shared: &Shared, node: &DgNode, now: Instant) {
+              loop {
+                  let due = {
+                      let mut h = lock(&node.heap);
+                      match h.peek() {
+                          Some(r) if r.0.at <= now => h.pop().map(|r| r.0),
+                          _ => None,
+                      }
+                  };
+                  let Some(p) = due else { break };
+                  noted(now, p.at);
+                  deliver(shared, node, p);
+              }
+          }
+
+          fn deliver(shared: &Shared, node: &DgNode, p: Pending) {
+          """)
+          open(path, "w", encoding="utf-8", newline="").write(s)
+
+          path = "src/call/recv.rs"
+          s = open(path, encoding="utf-8", newline="").read()
+          put("        let (lost, repaired) = (rx.heard.take_lost(), rx.heard.take_repaired());\n", """        let (lost, repaired) = (rx.heard.take_lost(), rx.heard.take_repaired());
+                  let said = std::mem::take(&mut rx.heard.w_said);
+          """)
+          put("            self.bump(TOKEN_REPAIRED);\n        }\n", """            self.bump(TOKEN_REPAIRED);
+                  }
+                  for (n, token) in said.into_iter().zip(["w_repeat_not_needed", "w_came_after_ask", "w_came_after_repeat", "w_early_first", "w_early_within", "w_early_sound", "w_early_unlearned"]) {
+                      for _ in 0..n {
+                          self.bump(token);
+                      }
+                  }
+          """)
+          open(path, "w", encoding="utf-8", newline="").write(s)
+          PY
+      - name: build
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            git checkout -q --force "$2"
+            "$(command -v python3 || command -v python)" ../change.py
+            git diff --stat
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
+          }
+          build one c422e396a85fa6859e4096829f90dcf5e5bb37c9
+      # Two hundred of each; which one goes first changes every round.
+      - name: rounds
+        run: |
+          once() {
+            echo "BEGIN $1 round $r"
+            case $1 in
+              plain) "../bins/one.exe" large_pictures_come_whole_over_a_line_that_loses --nocapture || true;;
+              line) LINE_PRECISE=1 "../bins/one.exe" large_pictures_come_whole_over_a_line_that_loses --nocapture || true;;
+              tick) TIMER_1MS=1 "../bins/one.exe" large_pictures_come_whole_over_a_line_that_loses --nocapture || true;;
+            esac
+            echo "END $1 round $r"
+          }
+          for r in $(seq 200); do
+            export NET_SEED=$((${{ matrix.run }} * 1000 + r))
+            case $(((r + ${{ matrix.run }}) % 3)) in
+              0) once plain; once line; once tick;;
+              1) once line; once tick; once plain;;
+              2) once tick; once plain; once line;;
+            esac
+          done
