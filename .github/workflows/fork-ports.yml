@@ -1,0 +1,91 @@
+name: fork ports
+
+# Throwaway, on its own branch only: serial ports on Windows. What the system
+# says of device names, then the tests of the interfaces at 97e0efb7, and the
+# same tests with the check as it was. Changed in the runner's own copy only.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-ports.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  ports:
+    name: ports
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 97e0efb7e75cd8d73f2447c2fc6d8f48f985a3c2
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the ports of this machine
+        shell: pwsh
+        run: |
+          $names = [System.IO.Ports.SerialPort]::GetPortNames()
+          "GetPortNames: $($names.Count): $($names -join ', ')"
+          $names | Set-Content -Encoding ascii ../names.txt
+          Get-PnpDevice -Class Ports -ErrorAction SilentlyContinue | Format-Table -AutoSize Status, FriendlyName, InstanceId
+          Get-ItemProperty HKLM:\HARDWARE\DEVICEMAP\SERIALCOMM -ErrorAction SilentlyContinue
+          exit 0
+      - name: probe
+        run: |
+          mkdir -p ../probe/src
+          cat > ../probe/Cargo.toml <<'T'
+          [package]
+          name = "probe"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          serialport = { version = "=4.9.0", default-features = false }
+          [workspace]
+          T
+          cat > ../probe/src/main.rs <<'R'
+          use std::path::Path;
+          fn main() {
+              let mut names: Vec<String> = [
+                  r"NUL", r"\\.\NUL", "COM1", r"\\.\COM1", "COM10", r"\\.\COM10", "COM99", r"\\.\COM99",
+                  r"\\.\/dev/ciris-no-such-port-0", "/dev/ciris-no-such-port-0", "/dev/null", r"\\.\/dev/null",
+              ].iter().map(|s| (*s).to_string()).collect();
+              for n in std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap_or_default().lines() {
+                  let n = n.trim().trim_start_matches('\u{feff}');
+                  if !n.is_empty() {
+                      names.push(n.to_string());
+                      names.push(format!(r"\\.\{n}"));
+                  }
+              }
+              for n in names {
+                  let p = Path::new(&n);
+                  let e = |e: &std::io::Error| format!("{:?} {:?}", e.kind(), e.raw_os_error());
+                  let tried = match p.try_exists() { Ok(b) => format!("Ok({b})"), Err(x) => e(&x) };
+                  let meta = match std::fs::metadata(p) { Ok(m) => format!("Ok(file {})", m.is_file()), Err(x) => e(&x) };
+                  let ser = match serialport::new(n.as_str(), 9600).open() { Ok(_) => "opens".to_string(), Err(x) => format!("{:?} {}", x.kind(), x.description) };
+                  println!("PROBE {n} | exists {} | try_exists {tried} | metadata {meta} | serialport {ser}", p.exists());
+                  if let Ok(held) = serialport::new(n.as_str(), 9600).open() {
+                      let again = match p.try_exists() { Ok(b) => format!("Ok({b})"), Err(x) => e(&x) };
+                      println!("PROBE {n} while held open | exists {} | try_exists {again}", p.exists());
+                      drop(held);
+                  }
+              }
+          }
+          R
+          cargo run --quiet --manifest-path ../probe/Cargo.toml -- ../names.txt
+      - name: the new check, new tests
+        run: cargo test --locked --lib --features "transport-reticulum mesh-harness test-anchor" -- mesh::rns:: --show-output
+      - name: the old check, new tests
+        if: ${{ !cancelled() }}
+        run: |
+          perl -pi -e 's/if !device_there\(path\) \{/if !path.exists() {/' src/mesh/rns/iface.rs
+          git diff
+          cargo test --locked --lib --features "transport-reticulum mesh-harness test-anchor" -- mesh::rns:: --show-output
