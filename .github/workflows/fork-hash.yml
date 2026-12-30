@@ -1,10 +1,10 @@
 name: fork hash
 
-# Throwaway, on its own branch only: the large pictures test on main with every
-# own unit hashed ("before", f7d32d87) and with none hashed on a node that has
-# nowhere to keep ("after", d19b47bc), by turns, on three Windows machines. The
-# source is changed in the runner's own copy only: the test prints more, and
-# its limits stay as they are.
+# Throwaway, on its own branch only: the large pictures test on main f7d32d87
+# ("before"), 34960047 ("middle") and d19b47bc ("after"), by turns, on three
+# Windows machines: on "after" one node's pictures came 300 to 500 ms late in 43
+# of 600 runs, on "before" in 9. The source is changed in the runner's own copy
+# only: the test prints more, and its limits stay as they are.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -74,6 +74,11 @@ jobs:
               let t0 = std::time::Instant::now();
               for i in 0..30 * seconds {
           """)
+          put("                let ms = clock.now_ms().saturating_sub(f.source_ms);\n", """                let ms = clock.now_ms().saturating_sub(f.source_ms);
+                          if ms > 200 {
+                              println!("LATE node {n} bytes {} captured {} late {ms}", f.bytes.len(), f.source_ms);
+                          }
+          """)
           put("                    if f.bytes.len() == large {\n", """                    if f.bytes.len() == large {
                                   println!("LARGE node {n} captured {} late {ms}", f.source_ms);
           """)
@@ -100,6 +105,7 @@ jobs:
             cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
           }
           build before f7d32d87aff113aa340a5bcba0f1506fe4ac5b67
+          build middle 34960047056f3ac48a5cebe008cd0d46ab50c84b
           build after d19b47bcbd54026fc2a932a90d76efccea59958d
       # Two hundred of each; which one goes first changes every round.
       - name: rounds
@@ -110,5 +116,9 @@ jobs:
             echo "END $1 round $r"
           }
           for r in $(seq 200); do
-            if [ $(((r + ${{ matrix.run }}) % 2)) = 1 ]; then once before; once after; else once after; once before; fi
+            case $(((r + ${{ matrix.run }}) % 3)) in
+              0) once before; once middle; once after;;
+              1) once middle; once after; once before;;
+              2) once after; once before; once middle;;
+            esac
           done
