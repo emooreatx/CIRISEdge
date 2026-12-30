@@ -1,0 +1,266 @@
+name: fork tree two
+
+# Throwaway, on its own branch only: four who talk on lines that do not carry
+# every sound, on main c422e396 ("before") and 084a807b ("merged", v47.11.0), by
+# turns. Both builds run both worlds: "equal" is the test as it was on c422e396,
+# "other" the one of 47.11.0 (each line and beat of its own, by seed). In the
+# runner's own copy only they also say whose sound each node sent to whom and
+# whose it left out, each node's parents, and what the choice of a parent saw.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-tree-two.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  voices:
+    name: tree ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the change for the measurement
+        run: |
+          cat > ../tree.py <<'PY'
+          def put(path, pairs):
+              s = open(path).read()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old, s.count(old))
+                  s = s.replace(old, new)
+              open(path, "w").write(s)
+
+          api = open("src/call/api.rs").read()
+          if "Goes::Over" in api:
+              gate = [("            match goes {\n                Some(Goes::Over)",
+                       "            watched::unit(now, &format!(\"{:?} {m:?}\", self.core.me_ix()), &unit.bytes, match goes {\n"
+                       "                Some(Goes::Over) => 1,\n                Some(Goes::Spare | Goes::Sign) => 2,\n                Some(Goes::Out) | None => 0,\n            });\n"
+                       "            match goes {\n                Some(Goes::Over)")]
+          else:
+              gate = [("            if hop.is_some_and(|hop| !hop.room_for_sound(now)) {\n",
+                       "            let over = hop.is_some_and(|hop| !hop.room_for_sound(now));\n"
+                       "            watched::unit(now, &format!(\"{:?} {m:?}\", self.core.me_ix()), &unit.bytes, usize::from(over));\n"
+                       "            if over {\n")]
+          put("src/call/api.rs", gate + [
+              ("        self.core.roll_stats(now);\n",
+               "        self.core.roll_stats(now);\n"
+               "        for p in self.core.tree().parents() {\n"
+               "            watched::tree(now, &format!(\"{:?}\", self.core.me_ix()), &p.stream.0, &format!(\"{:?} {:?} {:?}\", p.publisher, p.primary, p.standby));\n"
+               "        }\n"),
+          ])
+          with open("src/call/api.rs", "a") as f:
+              f.write('''
+          /// For a measurement: each second, whose sound a node sent to whom and whose it
+          /// left out, and each node's parents when they change.
+          pub mod watched {
+              use std::collections::BTreeMap;
+              use std::sync::Mutex;
+
+              type Sent = BTreeMap<(u64, String, String), [u32; 3]>;
+              static SENT: Mutex<Sent> = Mutex::new(BTreeMap::new());
+              static TREE: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::new(BTreeMap::new());
+
+              fn name(stream: &[u8]) -> String {
+                  stream.iter().take(4).map(|b| format!("{b:02x}")).collect()
+              }
+
+              /// A sound of the stream its first bytes name.
+              pub fn unit(now: u64, way: &str, bytes: &[u8], how: usize) {
+                  let mut all = SENT.lock().unwrap();
+                  let n = all.entry((now / 500, way.to_owned(), name(bytes))).or_default();
+                  n[how] += 1;
+              }
+
+              /// The parents of `me` for a stream.
+              pub fn tree(now: u64, me: &str, stream: &[u8], parents: &str) {
+                  let mut all = TREE.lock().unwrap();
+                  let told = all.entry((me.to_owned(), name(stream))).or_default();
+                  if told.last().is_none_or(|(_, p)| p != parents) {
+                      told.push((now, parents.to_owned()));
+                  }
+              }
+
+              /// All of it, a line each.
+              pub fn lines() -> Vec<String> {
+                  let sent = SENT.lock().unwrap();
+                  let tree = TREE.lock().unwrap();
+                  let mut out = Vec::new();
+                  for ((half, way, stream), [sent, over, spare]) in sent.iter() {
+                      out.push(format!("SENT {half} {way} {stream} {sent} {over} {spare}"));
+                  }
+                  for ((me, stream), told) in tree.iter() {
+                      for (at, p) in told {
+                          out.push(format!("TREE {at} {me} {stream} {p}"));
+                      }
+                  }
+                  out
+              }
+          }
+          ''')
+          import subprocess
+
+
+          def cut(commit, name):
+              src = subprocess.run(["git", "show", commit + ":src/mesh/wire/call_tests.rs"], check=True, capture_output=True, text=True).stdout
+              i = src.index("async fn " + name + "(")
+              return src[i:src.index("\n}\n", i) + 3]
+
+
+          say = """    println!("START {start}");
+              for (n, v) in voices.iter().enumerate() {
+                  println!("VOICE {n} {:02x}{:02x}{:02x}{:02x}", v.0[0], v.0[1], v.0[2], v.0[3]);
+              }
+              for l in crate::call::api::watched::lines() {
+                  println!("{l}");
+              }
+          """
+          equal = cut("c422e396a85fa6859e4096829f90dcf5e5bb37c9", "where_not_every_sound_fits_nobody_loses_a_speaker")
+          equal = equal.replace("where_not_every_sound_fits_nobody_loses_a_speaker", "watched_equal_lines")
+          at = "    assert!(\n        counts.iter().any(|c| c.contains_key(\"call_sound_over\"))"
+          assert equal.count(at) == 1
+          equal = equal.replace(at, say + at)
+          other = cut("084a807b", "four_over_narrow_lines").replace("four_over_narrow_lines", "watched_four")
+          other = other.replace("{\n", "{\n    use rand::{rngs::StdRng, Rng as _, SeedableRng as _};\n", 1)
+          at = "    (came.clone(), format!("
+          assert other.count(at) == 1
+          other = other.replace(at, say + at)
+          with open("src/mesh/wire/call_tests.rs", "a") as f:
+              f.write("""
+          /// For a measurement: the four of c422e396, on lines that are all alike.
+          #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+          """ + equal + """
+          /// For a measurement: the four of 47.11.0, each line and beat of its own.
+          #[tokio::test(start_paused = true)]
+          async fn watched_other_lines() {
+              let seed = std::env::var("SEED").unwrap().parse().unwrap();
+              let (_, all) = Box::pin(watched_four(seed)).await;
+              println!("{all}");
+          }
+
+          """ + other)
+
+          put("src/call/tree/selector.rs", [
+              ("    /// RM3 — whether a late move completed since last asked (once).\n",
+               '''    /// For a measurement: every candidate as the selector sees it now.
+              pub fn watched(&self, now_ms: u64) -> String {
+                  let mut out = format!("primary {:?} standby {:?}", self.primary, self.standby);
+                  for (p, c) in &self.cands {
+                      let s = c.meter.snapshot();
+                      let o = c.offer.as_ref().map(|o| {
+                          (o.depth, o.ancestry.clone(), o.headroom_bps, o.forwarder_headroom_bps, o.upstream_latency_ms, o.forwarding)
+                      });
+                      out.push_str(&format!(
+                          " | cand {p:?} score {:.3} loss {:.3} burst {:.3} lat {:.0} queue {:.0} bps {:.0} stab {:.2} win {} rtt {:.0} health {:?} link {:?} offer {o:?} age {} viable {}",
+                          self.score(c), s.loss, s.burst, s.latency_ms, s.queue_delay_ms, s.delivered_bps, s.stability, s.windows,
+                          c.rtt_ms, c.health.state(), c.link, now_ms.saturating_sub(c.offer_at_ms),
+                          self.viable(p, c, Role::Primary, now_ms),
+                      ));
+                  }
+                  out
+              }
+
+              /// RM3 — whether a late move completed since last asked (once).
+          '''),
+          ])
+          put("src/call/tree/room.rs", [
+              ("        let directs = sel.direct_children_by_offer(now, &publisher);\n        // RM6 before RM4",
+               "        let directs = sel.direct_children_by_offer(now, &publisher);\n"
+               "        let seen = self.watched_one(s, now);\n        // RM6 before RM4"),
+              ("        if let Some(SelectorAction::Subscribe { parent, .. }) = &act {\n            tracing::debug!(\n                target: \"ciris_edge::rxmove\",\n                me = %self.me,\n                stream = %super::stream_label(s),\n                to = %parent,\n",
+               "        if let Some(SelectorAction::Subscribe { parent, .. }) = &act {\n"
+               "            crate::call::api::watched::note(now, &format!(\"{:?}\", self.me), &s.0, &format!(\"MOVE to {parent:?} {seen}\"));\n"
+               "            tracing::debug!(\n                target: \"ciris_edge::rxmove\",\n                me = %self.me,\n                stream = %super::stream_label(s),\n                to = %parent,\n"),
+              ("    /// Every stream this node receives, with its chosen parents.\n    #[must_use]\n    pub fn parents(&self) -> Vec<AlmParents> {\n",
+               "    /// For a measurement: every received stream.\n    pub fn watched(&self, now: u64) -> Vec<(StreamId, String)> {\n        self.st.watched(now)\n    }\n\n"
+               "    /// Every stream this node receives, with its chosen parents.\n    #[must_use]\n    pub fn parents(&self) -> Vec<AlmParents> {\n"),
+              ("    fn receiver_move(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {\n",
+               '''    fn receiver_move(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {
+                  self.receiver_move_inner(s, now)
+              }
+
+              /// For a measurement: one received stream as this node sees it now.
+              fn watched_one(&self, s: StreamId, now: u64) -> String {
+                  let r: Vec<_> = self
+                      .readings
+                      .iter()
+                      .map(|((st, from), r)| (super::stream_label(*st).to_string(), *from, r.current(now)))
+                      .collect();
+                  format!(
+                      "late limit {:?} readings {r:?} {}",
+                      rxmove::LATE_MS,
+                      self.sels.get(&s).map(|x| x.watched(now)).unwrap_or_default()
+                  )
+              }
+
+              /// For a measurement: every received stream.
+              pub fn watched(&self, now: u64) -> Vec<(StreamId, String)> {
+                  self.sels.keys().map(|s| (*s, self.watched_one(*s, now))).collect()
+              }
+
+              #[allow(missing_docs)]
+              fn receiver_move_inner(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {
+          '''),
+          ])
+          put("src/call/api.rs", [
+              ("        for p in self.core.tree().parents() {\n",
+               "        for (s, line) in self.core.tree().watched(now) {\n"
+               "            watched::note(now, &format!(\"{:?}\", self.core.me_ix()), &s.0, &format!(\"EACH {line}\"));\n"
+               "        }\n"
+               "        for p in self.core.tree().parents() {\n"),
+              ("    /// All of it, a line each.\n",
+               '''    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+              /// What a node saw.
+              pub fn note(now: u64, me: &str, stream: &[u8], line: &str) {
+                  NOTES.lock().unwrap().push(format!("SEEN {now} {me} {} {line}", name(stream)));
+              }
+
+              /// All of it, a line each.
+          '''),
+              ("        let mut out = Vec::new();\n        for ((half,", "        let mut out = NOTES.lock().unwrap().clone();\n        for ((half,"),
+          ])
+          PY
+      - name: build the two
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            git checkout -q --force "$2"
+            python3 ../tree.py
+            git diff --stat
+            cargo test --locked --lib --no-run --message-format=json-render-diagnostics --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1"
+          }
+          build before c422e396a85fa6859e4096829f90dcf5e5bb37c9
+          build merged 084a807b52de3591f193d9c52c60c6aefbaa12f6
+      - name: a hundred rounds
+        run: |
+          once() {
+            echo "BEGIN $1 $2 round $r"
+            timeout 300 "../bins/$1" "watched_$2_lines" --nocapture || true
+            echo "END $1 $2 round $r"
+          }
+          for r in $(seq 100); do
+            export SEED=$((${{ matrix.run }} * 1000 + r))
+            if [ $(((r + ${{ matrix.run }}) % 2)) = 0 ]; then
+              once before equal; once merged equal; once before other; once merged other
+            else
+              once merged equal; once before equal; once merged other; once before other
+            fi
+          done
