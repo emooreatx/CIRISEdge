@@ -86,3 +86,25 @@ new row of the review file and regenerate the manifest:
   position: the text says the publisher keeps them and names no row.
 - The verifier's rule for a head's `epoch` at an epoch boundary.
 - The changelog's list of open items still names a chunk's position.
+- A node that cannot read the room's record. The text says what `forbidden`
+  and an absent member mean, and nothing for a node whose store cannot say
+  which it is. Edge as built keeps nothing then and starts the call all the
+  same; it names the reason `call_keeping_room_unread` to its host, reads
+  again as each epoch begins, and keeps from the host's next request once
+  the store answers. Whether that is a rule of the text (a node that cannot
+  read the member MUST NOT keep) is for the Constitution; the token is a
+  host's reason, not a refusal on the wire.
+
+## Edge as built against this text
+
+On the fork's `main` (34960047) and `store-doors` (438e4399):
+
+- `RoomMembers::stream_keeping` is the read of the member. No store answers
+  it yet, so a release node reads "cannot say"; and no store has doors for a
+  kept stream yet, so a release node keeps nothing and says
+  `call_keeping_no_store`.
+- The host is told what the room says by an event of the call, when the
+  call starts and when a reading differs.
+- In tests the whole path runs over a store in memory: a stream kept
+  through three epoch changes reads back as it was heard, the stored units
+  are the units sent, and every head matches the stored units.
