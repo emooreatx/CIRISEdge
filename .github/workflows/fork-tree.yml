@@ -1,0 +1,134 @@
+name: fork tree
+
+# Throwaway, on its own branch only: one call test many times over, alone on the
+# machine. In the runner's own copy only it also says, each half second, whose
+# sound each node sent to whom and whose it left out, and each node's parents.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-tree.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  voices:
+    name: tree ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d19b47bcbd54026fc2a932a90d76efccea59958d
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the change for the measurement
+        run: |
+          cat > ../tree.py <<'PY'
+          def put(path, pairs):
+              s = open(path).read()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old, s.count(old))
+                  s = s.replace(old, new)
+              open(path, "w").write(s)
+
+          put("src/call/api.rs", [
+              ("            if hop.is_some_and(|hop| !hop.room_for_sound(now)) {\n",
+               "            let over = hop.is_some_and(|hop| !hop.room_for_sound(now));\n"
+               "            watched::unit(now, &format!(\"{:?} {m:?}\", self.core.me_ix()), &unit.bytes, over);\n"
+               "            if over {\n"),
+              ("        self.core.roll_stats(now);\n",
+               "        self.core.roll_stats(now);\n"
+               "        for p in self.core.tree().parents() {\n"
+               "            watched::tree(now, &format!(\"{:?}\", self.core.me_ix()), &p.stream.0, &format!(\"{:?} {:?} {:?}\", p.publisher, p.primary, p.standby));\n"
+               "        }\n"),
+          ])
+          with open("src/call/api.rs", "a") as f:
+              f.write('''
+          /// For a measurement: each second, whose sound a node sent to whom and whose it
+          /// left out, and each node's parents when they change.
+          pub mod watched {
+              use std::collections::BTreeMap;
+              use std::sync::Mutex;
+
+              type Sent = BTreeMap<(u64, String, String), (u32, u32)>;
+              static SENT: Mutex<Sent> = Mutex::new(BTreeMap::new());
+              static TREE: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::new(BTreeMap::new());
+
+              fn name(stream: &[u8]) -> String {
+                  stream.iter().take(4).map(|b| format!("{b:02x}")).collect()
+              }
+
+              /// A sound of the stream its first bytes name.
+              pub fn unit(now: u64, way: &str, bytes: &[u8], over: bool) {
+                  let mut all = SENT.lock().unwrap();
+                  let n = all.entry((now / 500, way.to_owned(), name(bytes))).or_default();
+                  if over {
+                      n.1 += 1;
+                  } else {
+                      n.0 += 1;
+                  }
+              }
+
+              /// The parents of `me` for a stream.
+              pub fn tree(now: u64, me: &str, stream: &[u8], parents: &str) {
+                  let mut all = TREE.lock().unwrap();
+                  let told = all.entry((me.to_owned(), name(stream))).or_default();
+                  if told.last().is_none_or(|(_, p)| p != parents) {
+                      told.push((now, parents.to_owned()));
+                  }
+              }
+
+              /// All of it, a line each.
+              pub fn lines() -> Vec<String> {
+                  let sent = SENT.lock().unwrap();
+                  let tree = TREE.lock().unwrap();
+                  let mut out = Vec::new();
+                  for ((half, way, stream), (sent, over)) in sent.iter() {
+                      out.push(format!("SENT {half} {way} {stream} {sent} {over}"));
+                  }
+                  for ((me, stream), told) in tree.iter() {
+                      for (at, p) in told {
+                          out.push(format!("TREE {at} {me} {stream} {p}"));
+                      }
+                  }
+                  out
+              }
+          }
+          ''')
+          put("src/mesh/wire/call_tests.rs", [
+              ("    assert!(\n        counts.iter().any(|c| c.contains_key(\"call_sound_over\")),\n        \"all fits: {all}\"\n",
+               "    println!(\"START {start}\");\n"
+               "    for (n, v) in voices.iter().enumerate() {\n"
+               "        println!(\"VOICE {n} {:02x}{:02x}{:02x}{:02x}\", v.0[0], v.0[1], v.0[2], v.0[3]);\n"
+               "    }\n"
+               "    for l in crate::call::api::watched::lines() {\n"
+               "        println!(\"{l}\");\n"
+               "    }\n"
+               "    assert!(\n        counts.iter().any(|c| c.contains_key(\"call_sound_over\")),\n        \"all fits: {all}\"\n"),
+          ])
+          PY
+          python3 ../tree.py
+          git diff --stat
+      - name: build
+        run: |
+          set -o pipefail
+          cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+            | jq -r 'select(.executable != null) | .executable' | tail -1 > "$RUNNER_TEMP/path.txt"
+          test -s "$RUNNER_TEMP/path.txt"
+      - name: a hundred runs
+        run: |
+          for r in $(seq 100); do
+            echo "BEGIN round $r"
+            "$(cat "$RUNNER_TEMP/path.txt")" where_not_every_sound_fits_nobody_loses_a_speaker --nocapture || true
+            echo "END round $r"
+          done
