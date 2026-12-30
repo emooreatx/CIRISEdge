@@ -82,7 +82,8 @@ jobs:
           R
           cargo run --quiet --manifest-path ../probe/Cargo.toml -- ../names.txt
       - name: the new check, new tests
-        run: cargo test --locked --lib --features "transport-reticulum mesh-harness test-anchor" -- mesh::rns:: --show-output
+        run: |
+          cargo test --locked --lib --features "transport-reticulum mesh-harness test-anchor" -- mesh::rns:: --show-output
       - name: the old check, new tests
         if: ${{ !cancelled() }}
         run: |
