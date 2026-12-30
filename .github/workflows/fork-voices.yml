@@ -1,0 +1,46 @@
+name: fork voices
+
+# Throwaway, on its own branch only: one call test many times over, alone on the
+# machine, as it is. It prints its table and every node's counters itself.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-voices.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  voices:
+    name: voices ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d19b47bcbd54026fc2a932a90d76efccea59958d
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build
+        run: |
+          set -o pipefail
+          cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+            | jq -r 'select(.executable != null) | .executable' | tail -1 > "$RUNNER_TEMP/path.txt"
+          test -s "$RUNNER_TEMP/path.txt"
+      - name: a hundred runs
+        run: |
+          for r in $(seq 100); do
+            echo "BEGIN round $r"
+            "$(cat "$RUNNER_TEMP/path.txt")" where_not_every_sound_fits_nobody_loses_a_speaker --nocapture || true
+            echo "END round $r"
+          done

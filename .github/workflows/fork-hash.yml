@@ -1,10 +1,10 @@
 name: fork hash
 
-# Throwaway, on its own branch only: the large pictures test on main before
-# ("before") and after ("after") every unit of an own stream is hashed as it is
-# sealed, by turns on ONE machine. The source is changed in the runner's own
-# copy only: the test prints more, and its limits stay as they are. A second
-# run, on three Windows machines: the first had 1 and 7 failures in 200.
+# Throwaway, on its own branch only: the large pictures test on main with every
+# own unit hashed ("before", f7d32d87) and with none hashed on a node that has
+# nowhere to keep ("after", d19b47bc), by turns, on three Windows machines. The
+# source is changed in the runner's own copy only: the test prints more, and
+# its limits stay as they are.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -99,8 +99,8 @@ jobs:
             test -s ../bins/path.txt
             cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
           }
-          build before 68ab67b056cd0e075b27daa27c2b42b0f63a84da
-          build after f7d32d87aff113aa340a5bcba0f1506fe4ac5b67
+          build before f7d32d87aff113aa340a5bcba0f1506fe4ac5b67
+          build after d19b47bcbd54026fc2a932a90d76efccea59958d
       # Two hundred of each; which one goes first changes every round.
       - name: rounds
         run: |
