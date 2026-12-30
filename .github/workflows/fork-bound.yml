@@ -1,0 +1,119 @@
+name: fork bound
+
+# Throwaway, on its own branch only: how many of a file's chunks one holder is
+# asked for at once (PullConfig::per_holder: 1, 2, 3 or 8, as it is) on a node
+# that is NOT starved: main with one room at a time, the four tests of a
+# chunked file without a lost answer, by turns on ONE machine.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-bound.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  files:
+    name: bound ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: the machine
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|MHz'; openssl speed -seconds 2 sha256 2>/dev/null | tail -1
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      # Two switches are put into the runner's own copy only. WAIT_MS: how long
+      # a test looks before it gives up (45 s as it is), so that a file that
+      # is late is seen to come. PER_HOLDER: how many of a file's chunks one
+      # holder is asked for at once (8 as it is).
+      # One change is to the test alone: a node that searched for a holder is
+      # told of, not a panic, so that a run's times are always printed.
+      - name: build
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/change.py" <<'PY'
+          def put(path, pairs):
+              s = open(path).read()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old, s.count(old))
+                  s = s.replace(old, new)
+              open(path, "w").write(s)
+
+          read = """
+          fn {name}() -> {ty} {{
+              static SET: std::sync::OnceLock<{ty}> = std::sync::OnceLock::new();
+              *SET.get_or_init(|| std::env::var("{var}").map_or({or_}, |v| v.parse().unwrap()))
+          }}
+          """
+          t = "src/mesh/wire/blob/live_receipt_tests.rs"
+          s = open(t).read().replace("UNOPENED_MS", "unopened_ms()")
+          open(t, "w").write(s)
+          put(t, [("const unopened_ms(): u64 = 45_000;\n",
+                   read.format(name="unopened_ms", ty="u64", var="WAIT_MS", or_="45_000"))])
+          put("src/blob/pull.rs", [
+              ("            per_holder: 8,\n", "            per_holder: per_holder(),\n"),
+              ("impl Default for PullConfig {\n",
+               read.format(name="per_holder", ty="u32", var="PER_HOLDER", or_="8")
+               + "\nimpl Default for PullConfig {\n"),
+          ])
+          s = open(t).read()
+          if "if turn % 5 != 0 {" in s:
+              a = s.index("            // Told when it changes, looked at once a second")
+              b = s.index("            if said[at] != now {", a)
+              s = s[:a] + '            let now = format!("holds {held:?}");\n' + s[b:]
+              end = "    stop.store(true, Ordering::Relaxed);\n    to.map("
+              assert s.count(end) == 1 and s.count("    let mut turn = 0;\n") == 1 and s.count("        turn += 1;\n") == 1
+              s = s.replace("    let mut turn = 0;\n", "").replace("        turn += 1;\n", "")
+              s = s.replace(end, """    for at in to {
+                  if took[at].is_none() {
+                      let (l, g) = (f.answer(at).await, f.gates(at).await);
+                      println!("{run}: {} never whole; file_holders: {l}; gate: {g}", NAMES[at]);
+                  }
+              }
+          """ + end)
+          a = s.find("            assert!(\n                searched <= unanswered,\n")
+          if a >= 0:
+              s = s[:a] + s[a:].replace("assert!(\n                searched <= unanswered,\n", "if searched > unanswered { println!(\n", 1).replace("            );\n", "            ); }\n", 1)
+          open(t, "w").write(s)
+          PY
+          build() {
+            git checkout -q --force "$2"
+            python3 "$RUNNER_TEMP/change.py"
+            git diff
+            rm -rf target/debug/incremental
+            cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tail -1 > "$RUNNER_TEMP/path.txt"
+            test -s "$RUNNER_TEMP/path.txt"
+            cp "$(cat "$RUNNER_TEMP/path.txt")" "$RUNNER_TEMP/$1"
+          }
+          build rule 34960047056f3ac48a5cebe008cd0d46ab50c84b
+          df -h . | tail -1
+      # Round 0 only warms the machine up. The leg that goes first moves on by
+      # one with every round and machine.
+      - name: rounds
+        run: |
+          export WAIT_MS=120000 RUSTC_BOOTSTRAP=1 BIN="$RUNNER_TEMP/rule"
+          round() {
+            export PER_HOLDER=$1
+            echo "BEGIN h$1 alone round $r"
+            "$BIN" live_receipt_tests::a_chunked_file --skip first_answer_is_lost -Z unstable-options --report-time --show-output || true
+            echo "END h$1 alone round $r"
+          }
+          r=0; round 8
+          legs=(1 2 3 8)
+          for r in 1 2 3 4 5 6; do
+            for i in 0 1 2 3; do round ${legs[$(( (i + r + ${{ matrix.run }}) % 4 ))]}; done
+          done
