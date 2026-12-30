@@ -1,11 +1,9 @@
 name: fork files
 
-# Throwaway, on its own branch only: the file tests on main before and after a
-# store that lists nobody as a file's holder is believed, in turn on ONE
-# machine: one test at a time, and four at once as the suite runs them. A
-# third leg, v47.10.1 (frames only), runs one test at a time. "apart" is four
-# processes at a time with one test each: the load of four at once, but no
-# stores of another test in the process.
+# Throwaway, on its own branch only: how many of a file's chunks one holder is
+# asked for at once (PullConfig::per_holder: 1, 2, 3 or 8, as it is), on
+# 85f71a0a, by turns on ONE machine: four tests at once in one process
+# ("four"), and in four processes ("apart").
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -41,11 +39,9 @@ jobs:
       # a test looks before it gives up (45 s as it is), so that a file that
       # is late is seen to come. PER_HOLDER: how many of a file's chunks one
       # holder is asked for at once (8 as it is).
-      # Two changes are to the tests alone: v47.10.1's loop asked every gate each
-      # second, which made it look at the clock only every half minute, so it
-      # gets the loop of today; and a node that searched for a holder is told
-      # of, not a panic, so that a run's times are always printed.
-      - name: build the three
+      # One change is to the test alone: a node that searched for a holder is
+      # told of, not a panic, so that a run's times are always printed.
+      - name: build
         run: |
           set -o pipefail
           cat > "$RUNNER_TEMP/change.py" <<'PY'
@@ -103,46 +99,35 @@ jobs:
             test -s "$RUNNER_TEMP/path.txt"
             cp "$(cat "$RUNNER_TEMP/path.txt")" "$RUNNER_TEMP/$1"
           }
-          build new 4ed76be06c4bf04f46832e77b5ebbf03d4ad0633
           build rule 85f71a0a1324aa90bd60a5da31869483567305f0
-          build v4710 09ee2cd5493c6fe4f4c188741835d73517890574
           df -h . | tail -1
-      # Round 0 only warms the machine up.
+      # Round 0 only warms the machine up. The leg that goes first moves on by
+      # one with every round and machine.
       - name: rounds
         run: |
-          export WAIT_MS=120000
+          export WAIT_MS=120000 RUSTC_BOOTSTRAP=1 BIN="$RUNNER_TEMP/rule"
           one() {
-            "$1" "$2" --exact --test-threads=1 -Z unstable-options --report-time --show-output > "$3/${2##*::}" 2>&1 || true
+            "$BIN" "$1" --exact --test-threads=1 -Z unstable-options --report-time --show-output > "$2/${1##*::}" 2>&1 || true
           }
           export -f one
           round() {
-            kind=$1; shift
-            for n in "$@"; do
-              echo "BEGIN $n $kind round $r"
-              if [ $kind = apart ]; then
-                d=$(mktemp -d)
-                "$RUNNER_TEMP/$n" live_receipt_tests:: --list | sed -n 's/: test$//p' \
-                  | RUSTC_BOOTSTRAP=1 xargs -P 4 -I {} bash -c 'one "$@"' _ "$RUNNER_TEMP/$n" {} "$d"
-                cat "$d"/*
-                echo "END $n $kind round $r"
-                continue
-              fi
-              if [ $kind = four ]; then
-                set -- live_receipt_tests:: --test-threads=4
-              else
-                set -- live_receipt_tests:: --test-threads=1
-              fi
-              RUSTC_BOOTSTRAP=1 "$RUNNER_TEMP/$n" "$@" -Z unstable-options --report-time --show-output || true
-              echo "END $n $kind round $r"
-            done
+            export PER_HOLDER=$2
+            echo "BEGIN h$2 $1 round $r"
+            if [ $1 = apart ]; then
+              d=$(mktemp -d)
+              "$BIN" live_receipt_tests:: --list | sed -n 's/: test$//p' \
+                | xargs -P 4 -I {} bash -c 'one "$@"' _ {} "$d"
+              cat "$d"/*
+            else
+              "$BIN" live_receipt_tests:: --test-threads=4 -Z unstable-options --report-time --show-output || true
+            fi
+            echo "END h$2 $1 round $r"
           }
-          r=0; round four new rule
+          r=0; round four 8
+          legs=(1 2 3 8)
           for r in 1 2 3 4; do
-            # The job must end by itself: no new round after four hours.
             if [ $SECONDS -gt 14400 ]; then echo "no time for round $r"; break; fi
-            if [ $(( (r + ${{ matrix.run }}) % 2 )) = 1 ]; then order="new rule"; else order="rule new"; fi
-            round four $order
-            # v47.10.1 is now first, now last, of the three.
-            if [ $r -le 2 ]; then round alone v4710 $order; else round alone $order v4710; fi
-            round apart $order
+            for kind in four apart; do
+              for i in 0 1 2 3; do round $kind ${legs[$(( (i + r + ${{ matrix.run }}) % 4 ))]}; done
+            done
           done
