@@ -3,7 +3,8 @@ name: fork hash
 # Throwaway, on its own branch only: the large pictures test on main before
 # ("before") and after ("after") every unit of an own stream is hashed as it is
 # sealed, by turns on ONE machine. The source is changed in the runner's own
-# copy only: the test prints more, and its limits stay as they are.
+# copy only: the test prints more, and its limits stay as they are. A second
+# run, on three Windows machines: the first had 1 and 7 failures in 200.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -19,12 +20,12 @@ env:
 
 jobs:
   large:
-    name: hash ${{ matrix.os }}
+    name: hash ${{ matrix.run }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        run: [1, 2, 3]
+    runs-on: windows-latest
     timeout-minutes: 180
     defaults:
       run:
@@ -36,9 +37,6 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.97.0
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
-        timeout-minutes: 5
       - name: the change for the measurement
         run: |
           cat > ../change.py <<'PY'
@@ -112,5 +110,5 @@ jobs:
             echo "END $1 round $r"
           }
           for r in $(seq 200); do
-            if [ $((r % 2)) = 1 ]; then once before; once after; else once after; once before; fi
+            if [ $(((r + ${{ matrix.run }}) % 2)) = 1 ]; then once before; once after; else once after; once before; fi
           done
