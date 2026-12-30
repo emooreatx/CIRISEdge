@@ -1,0 +1,67 @@
+name: fork test line
+
+# Throwaway, on its own branch only: the in-memory line of the call tests on
+# Windows as fix/test-line-on-windows (c21a965b) has it. In the runner's own copy
+# only, large_pictures prints each node's counters when it passes, too.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-testline.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  line:
+    name: test line
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: c21a965b38ee6a5b73ba0d68fac3facf126026b7
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build
+        id: build
+        run: |
+          set -o pipefail
+          perl -pi -e 's/eprintln!\("node \{n\}: \{c:\?\}"\);/eprintln!("node {n}: {c:?} {counts:?}");/' src/mesh/wire/call_tests.rs
+          git diff
+          cargo test --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+            | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../path.txt
+          test -s ../path.txt
+          cp "$(cat ../path.txt)" ../one.exe
+      - name: the three as a whole
+        run: |
+          ../one.exe mesh::link::mem mesh::wire::call call::
+      - name: large pictures, other seeds
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for r in $(seq 200); do
+            echo "BEGIN mended round $r"
+            NET_SEED=$((41000 + r)) ../one.exe large_pictures_come_whole_over_a_line_that_loses --nocapture || true
+            echo "END mended round $r"
+          done
+      - name: the coarse timer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for r in $(seq 20); do
+            echo "BEGIN coarse round $r"
+            ../one.exe what_a_coarse_timer_hands_out_late_is_not_asked_for --nocapture || true
+            echo "END coarse round $r"
+          done
+      - name: handed out when it is due
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for r in $(seq 20); do
+            ../one.exe on_real_time_a_datagram_is_handed_out_when_it_is_due || true
+          done
