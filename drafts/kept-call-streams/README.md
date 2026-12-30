@@ -95,9 +95,20 @@ new row of the review file and regenerate the manifest:
   read the member MUST NOT keep) is for the Constitution; the token is a
   host's reason, not a refusal on the wire.
 
+- A node that stops in a call. The text says the producer signs a head at
+  each epoch boundary, on a cadence and at sealing, and nothing for the
+  units a stopped node left in its store past its last head. Edge as built
+  signs a head over them when the node starts again, and that head does not
+  seal the stream: the call seals and sends ahead of the store, so the node
+  does not know what it sent after the last unit the store holds. Such a
+  stream then has no sealing head for good, which says that its end is not
+  known. Whether the text should say so, and whether a verifier may take a
+  stream with no sealing head as ended once its publisher has left the
+  call, is for the Constitution.
+
 ## Edge as built against this text
 
-On the fork's `main` (34960047) and `store-doors` (438e4399):
+On the fork's `main` (fa7d8607) and `store-doors` (120c6e74):
 
 - `RoomMembers::stream_keeping` is the read of the member. No store answers
   it yet, so a release node reads "cannot say"; and no store has doors for a
@@ -108,3 +119,18 @@ On the fork's `main` (34960047) and `store-doors` (438e4399):
 - In tests the whole path runs over a store in memory: a stream kept
   through three epoch changes reads back as it was heard, the stored units
   are the units sent, and every head matches the stored units.
+- A node with no keeper hashes nothing of what it sends, and a stream that
+  began then is not kept later: its first units are in no log.
+- After a stop, `close_unheaded` signs the head described above for each
+  stream the store names (`KeptRead::unheaded`), and a reading says how
+  many units no head covers (`ReadSummary::past_heads`).
+
+## What a store's doors for kept streams have to offer
+
+Edge's two seams, `KeptStore` and `KeptRead` in `src/call/keeper.rs`, are
+the whole list. To write: a keeping's start (position and subtree roots),
+an epoch (position of its unit 0, the binding, the key, wrapped to the
+publisher alone), units in order and durable on return, the bytes of a head
+for signing, and the signed head. To read: the keepings, the epochs with
+their keys for whom they are wrapped to, units from a position, the heads,
+and the streams with a unit no head covers.
