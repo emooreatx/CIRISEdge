@@ -3,6 +3,8 @@ name: fork tree
 # Throwaway, on its own branch only: one call test many times over, alone on the
 # machine. In the runner's own copy only it also says, each half second, whose
 # sound each node sent to whom and whose it left out, and each node's parents.
+# And what the choice of a parent saw of each candidate: once a second, and at
+# the moment a node leaves the speaker's own line because it is late.
 on:
   push:
     branches: [ci/live-receipt-timing]
@@ -27,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d19b47bcbd54026fc2a932a90d76efccea59958d
+          ref: 8e716bd29d29021963823d69c0af34be0ad0b190
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
         timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.97.0
@@ -115,6 +117,83 @@ jobs:
                "        println!(\"{l}\");\n"
                "    }\n"
                "    assert!(\n        counts.iter().any(|c| c.contains_key(\"call_sound_over\")),\n        \"all fits: {all}\"\n"),
+          ])
+          put("src/call/tree/selector.rs", [
+              ("    /// RM3 — whether a late move completed since last asked (once).\n",
+               '''    /// For a measurement: every candidate as the selector sees it now.
+              pub fn watched(&self, now_ms: u64) -> String {
+                  let mut out = format!("primary {:?} standby {:?}", self.primary, self.standby);
+                  for (p, c) in &self.cands {
+                      let s = c.meter.snapshot();
+                      let o = c.offer.as_ref().map(|o| {
+                          (o.depth, o.ancestry.clone(), o.headroom_bps, o.forwarder_headroom_bps, o.upstream_latency_ms, o.forwarding)
+                      });
+                      out.push_str(&format!(
+                          " | cand {p:?} score {:.3} loss {:.3} burst {:.3} lat {:.0} queue {:.0} bps {:.0} stab {:.2} win {} rtt {:.0} health {:?} link {:?} offer {o:?} age {} viable {}",
+                          self.score(c), s.loss, s.burst, s.latency_ms, s.queue_delay_ms, s.delivered_bps, s.stability, s.windows,
+                          c.rtt_ms, c.health.state(), c.link, now_ms.saturating_sub(c.offer_at_ms),
+                          self.viable(p, c, Role::Primary, now_ms),
+                      ));
+                  }
+                  out
+              }
+
+              /// RM3 — whether a late move completed since last asked (once).
+          '''),
+          ])
+          put("src/call/tree/room.rs", [
+              ("        let directs = sel.direct_children_by_offer(now, &publisher);\n        // RM6 before RM4",
+               "        let directs = sel.direct_children_by_offer(now, &publisher);\n"
+               "        let seen = self.watched_one(s, now);\n        // RM6 before RM4"),
+              ("        if let Some(SelectorAction::Subscribe { parent, .. }) = &act {\n            tracing::debug!(\n                target: \"ciris_edge::rxmove\",\n                me = %self.me,\n                stream = %super::stream_label(s),\n                to = %parent,\n",
+               "        if let Some(SelectorAction::Subscribe { parent, .. }) = &act {\n"
+               "            crate::call::api::watched::note(now, &format!(\"{:?}\", self.me), &s.0, &format!(\"MOVE to {parent:?} {seen}\"));\n"
+               "            tracing::debug!(\n                target: \"ciris_edge::rxmove\",\n                me = %self.me,\n                stream = %super::stream_label(s),\n                to = %parent,\n"),
+              ("    fn receiver_move(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {\n",
+               '''    fn receiver_move(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {
+                  self.receiver_move_inner(s, now)
+              }
+
+              /// For a measurement: one received stream as this node sees it now.
+              fn watched_one(&self, s: StreamId, now: u64) -> String {
+                  let r: Vec<_> = self
+                      .readings
+                      .iter()
+                      .map(|((st, from), r)| (super::stream_label(*st).to_string(), *from, r.current(now)))
+                      .collect();
+                  format!(
+                      "late limit {:?} readings {r:?} {}",
+                      rxmove::LATE_MS,
+                      self.sels.get(&s).map(|x| x.watched(now)).unwrap_or_default()
+                  )
+              }
+
+              /// For a measurement: every received stream.
+              pub fn watched(&self, now: u64) -> Vec<(StreamId, String)> {
+                  self.sels.keys().map(|s| (*s, self.watched_one(*s, now))).collect()
+              }
+
+              #[allow(missing_docs)]
+              fn receiver_move_inner(&mut self, s: StreamId, now: u64) -> Vec<Outgoing> {
+          '''),
+          ])
+          put("src/call/api.rs", [
+              ("        for p in self.core.tree().parents() {\n",
+               "        for (s, line) in self.core.tree().watched(now) {\n"
+               "            watched::note(now, &format!(\"{:?}\", self.core.me_ix()), &s.0, &format!(\"EACH {line}\"));\n"
+               "        }\n"
+               "        for p in self.core.tree().parents() {\n"),
+              ("    /// All of it, a line each.\n",
+               '''    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+              /// What a node saw.
+              pub fn note(now: u64, me: &str, stream: &[u8], line: &str) {
+                  NOTES.lock().unwrap().push(format!("SEEN {now} {me} {} {line}", name(stream)));
+              }
+
+              /// All of it, a line each.
+          '''),
+              ("        let mut out = Vec::new();\n        for ((half,", "        let mut out = NOTES.lock().unwrap().clone();\n        for ((half,"),
           ])
           PY
           python3 ../tree.py
