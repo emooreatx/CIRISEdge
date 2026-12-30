@@ -1,7 +1,7 @@
 From 3835e1524d373f1209620d59fea74211ee721004 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 06:38:01 +0000
-Subject: [PATCH 2/2] 5.3.3.10: link-stream seal draft, after a review of the
+Subject: [PATCH 2/4] 5.3.3.10: link-stream seal draft, after a review of the
  construction
 
 Follows CIRISVerify's second commit on the seal:

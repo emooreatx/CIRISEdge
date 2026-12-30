@@ -1,8 +1,8 @@
-From bbc3bdde02fb176e0ac337454bf62c6fbb4aa965 Mon Sep 17 00:00:00 2001
+From fdea26494730df001d056dba1acd41ece0366482 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 08:19:42 +0000
-Subject: [PATCH] transit: link-stream seal draft, wording after the first use
- in Edge
+Subject: [PATCH 3/4] transit: link-stream seal draft, wording after the first
+ use in Edge
 
 Who says it reads streams and for which links; what a reader may use of a
 stream that was cut short; how long a reader waits for the carrier's end

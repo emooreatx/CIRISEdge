@@ -1,7 +1,7 @@
-From 7e11dc341eeec4f6ef6034383afcfd94ea97dd1b Mon Sep 17 00:00:00 2001
+From 68f4714b94929ea143102907dfbf790bf17a98c5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 06:38:00 +0000
-Subject: [PATCH 2/2] transit: link-stream seal, after an independent review
+Subject: [PATCH 2/4] transit: link-stream seal, after an independent review
 
 A fresh read of 751b54c found one bug and several rules that lost honest
 streams or left a choice to the caller.
