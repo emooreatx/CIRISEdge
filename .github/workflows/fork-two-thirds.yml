@@ -1,0 +1,63 @@
+name: fork two thirds
+
+# Throwaway, on its own branch only: the test of a voice on a line that takes two
+# thirds of it, on upstream's v47.11.0 (4eb9661a, in this repository's history by
+# its merge) and on main 76097f7f, by turns. Nothing is changed in either.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-two-thirds.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  voices:
+    name: thirds ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { run: 1, os: ubuntu-latest }
+          - { run: 2, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build the two
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            git checkout -q --force "$2"
+            cargo test --locked --lib --no-run --message-format=json-render-diagnostics --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1"
+          }
+          build upstream 4eb9661a
+          build ours 76097f7f2af28b44cfe129ff328e6c426fbfa0b9
+      - name: a hundred rounds
+        run: |
+          once() {
+            echo "BEGIN $1 round $r"
+            "../bins/$1" where_not_even_the_sound_fits_what_comes_is_in_time --nocapture || true
+            echo "END $1 round $r"
+          }
+          for r in $(seq 100); do
+            if [ $(((r + ${{ matrix.run }}) % 2)) = 0 ]; then
+              once upstream; once ours
+            else
+              once ours; once upstream
+            fi
+          done
