@@ -1,0 +1,71 @@
+name: fork new store
+
+# Throwaway, on its own branch only: try/persist-ceg-3, the head of next with
+# Persist's new store in place of SQLite. The suite, the five link tests and the
+# twelve live file tests, each on a machine of its own; built as fork-platforms
+# builds them, with rooms-mls. Nothing is changed in the source.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-new-store.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+  F: transport-reticulum mesh-harness test-anchor
+  OPT: profile.dev.package.ciris-edge.opt-level=1
+
+jobs:
+  new:
+    name: new store, ${{ matrix.what }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        what: [suite, links, live files]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7184260c5789c05f1c937e94fcf8d4f637381778
+      - name: install libsqlite3-dev (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build
+        run: cargo test --config "$OPT" --locked --lib --no-run --features "$F"
+      - name: the suite
+        if: matrix.what == 'suite'
+        run: >-
+          cargo test --config "$OPT" --locked --lib --features "$F" -- --show-output
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          --skip node_an_agent_keeps_the_same_in_both_places_it_runs_in
+          --skip live_receipt_tests::
+      - name: the link tests
+        if: matrix.what == 'links'
+        run: >-
+          cargo test --config "$OPT" --locked --lib --features "$F" -- --show-output --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          node_an_agent_keeps_the_same_in_both_places_it_runs_in
+      - name: the live file tests
+        if: matrix.what == 'live files'
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo test --config "$OPT" --locked --lib --features "$F" -- --show-output 'live_receipt_tests::'
