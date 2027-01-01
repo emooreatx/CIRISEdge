@@ -209,6 +209,9 @@ Commits before it, for whoever compares:
 - **Windows figures from before c21a965b** carry 10 to 14 ms of lateness of the simulated line itself. Two commits
   compared on one machine stand; the figures by themselves do not.
 - **Files on v47.11.0:** where the first answer is lost a file is whole after 12 to 15 s; it was 33 to 37 s before.
+- **Files on Windows:** a 3 MB file in chunks is whole after 3.1 s in the middle. v47.11.1 takes 9.7 s there (eight rounds on
+  one machine, another than the 3.1 s come from), for its pieces wait for a window that is full again and again, and a timer
+  there wakes late. The mends of `fix/five-mends-47.11.1` change nothing about that: 9.8 s by turns on the same machine.
 - **Pictures**, as leviculum's page for Edge asks, measured before 47.11.0 was merged: two whole nodes on
   loopback, a minute for each case, 1,500 pictures of 20 kB. No picture was lost or given up in any case. The longest took 7 ms alone and
   12 ms beside a file; told that the uplink takes 8 Mbit/s, 25 ms alone and 38 ms beside a file on the
