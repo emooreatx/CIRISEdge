@@ -1,0 +1,51 @@
+name: fork mends live
+
+# Throwaway, on its own branch only: the twelve live file tests of
+# fix/five-mends-47.11.1 (833c22df) one at a time, as its ci.yml runs them: its
+# copy of them has no lock that keeps four rooms from running side by side. And
+# v47.11.1 itself (c1b8647c), one at a time and side by side, beside it.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-mends-live.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  live:
+    name: ${{ matrix.what }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: "mends, one at a time, Linux", ref: 833c22df5375745b0555eaeb71555598de65d075, threads: 1, os: ubuntu-latest }
+          - { what: "mends, one at a time, Windows", ref: 833c22df5375745b0555eaeb71555598de65d075, threads: 1, os: windows-latest }
+          - { what: "v47.11.1, one at a time, Linux", ref: c1b86478c7d9f4e49a69ce638588b6441ded0c8c, threads: 1, os: ubuntu-latest }
+          - { what: "v47.11.1, side by side, Linux", ref: c1b86478c7d9f4e49a69ce638588b6441ded0c8c, threads: 4, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - name: install libsqlite3-dev (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the live file tests
+        run: >-
+          cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --locked --lib
+          --features "transport-reticulum mesh-harness test-anchor"
+          -- --show-output --test-threads ${{ matrix.threads }} 'live_receipt_tests::'
