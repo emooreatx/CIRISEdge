@@ -1,4 +1,4 @@
-From 6189baea514fa81968dbcce320b31f42b6533042 Mon Sep 17 00:00:00 2001
+From da5a058b43bd2aa7701321d2a454c7a91fb89469 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 30 Dec 2026 02:44:34 +0000
 Subject: [PATCH] 5.1, 5.3.3.7, 5.3.3.8: kept call streams, proposed text for
@@ -68,7 +68,7 @@ Claude-Session: https://claude.ai/code/session_01RmimP6TfxrCYv61HwzKEDF
  4 files changed, 56 insertions(+), 42 deletions(-)
 
 diff --git a/constitution/part_5_transport_substrate.md b/constitution/part_5_transport_substrate.md
-index 356d293..9820d70 100644
+index 10d99348..5e9eda0f 100644
 --- a/constitution/part_5_transport_substrate.md
 +++ b/constitution/part_5_transport_substrate.md
 @@ -60,7 +60,7 @@ They MUST be used exactly as written and MUST NOT be snake_cased. They MUST NOT
@@ -80,7 +80,7 @@ index 356d293..9820d70 100644
  
  **Per-stream DEK under the group exporter (normative).** "One DEK per `(stream_id, epoch)`" is read literally. The epoch DEK of a `live_stream` is **derived** from the group's MLS exporter secret for that epoch. The derivation uses an **empty exporter context** so every implementation derives the same bytes, and the stream is bound by a KDF after it:
  
-@@ -397,7 +397,7 @@ nonce[12] = prefix[7] ‖ counter_be[4] ‖ last_flag[1]
+@@ -401,7 +401,7 @@ nonce[12] = prefix[7] ‖ counter_be[4] ‖ last_flag[1]
  
  - **`prefix[7]`** — derived, NOT transmitted: `prefix = HKDF-SHA256(epoch_dek; info)[0..7]` where the HKDF `info` is the **byte-exact** concatenation: `info = b"ciris-stream-nonce/v1" ‖ stream_id_utf8 ‖ epoch_be8`, with `stream_id_utf8` = the UTF-8 bytes of the stream's id in its own form, `av-` or `file-` followed by the lowercase hex of the 32 bytes the chunk header carries, 67 or 69 bytes, and **`epoch_be8` = the `u64` epoch as 8-byte big-endian** (`epoch.to_be_bytes()`, consistent with `counter_be`). **This encoding is normative and MUST be byte-identical across producer, substrate, and every consumer**. Every consumer recomputes this exact nonce to *open* chunks, so any BE/LE/ASCII disagreement on `epoch` yields a different `prefix` → different nonce → GCM auth-tag failure (silent whole-stream decryption failure), the same hazard class `counter_be` already guards. No length-prefix on `stream_id` is required. The tag prefix has a fixed length, the id's own first bytes say which of its two forms it has, each form has one length, and the `epoch` suffix is 8 bytes. So the parse is unambiguous, and distinct `(stream_id, epoch)` pairs always yield distinct `info`. A realtime data stream ([CC 5.3.3.4](#5.3.3.4)) takes the `av-` form, which names a stream id and claims nothing about media. The bare 64-hex form names only an inline blob's one-leaf log and seals no chunk ([CC 5.3.3.8](#5.3.3.8)). Matches the **`KEY_GRANT_V1_INFO`** versioned-context HKDF pattern (`b"cewp-key-grant/v1"`). Per-`(stream_id, epoch)` unique; verifiable by any holder of the epoch DEK
  - **`counter_be[4]`** — 32-bit big-endian; hard ceiling 2³²−1 chunks per epoch. Substrate MUST force an epoch roll before wrap. Recommended operational cap: **`MAX_CHUNKS_PER_EPOCH = 2²⁴`** (~16.7M chunks/epoch) to keep per-epoch state + proof sizes bounded (operator-tunable)
@@ -89,7 +89,7 @@ index 356d293..9820d70 100644
  
  **Cross-epoch counter reset is nonce-safe (normative reasoning)**: GCM's catastrophic case is reuse of a `(key, nonce)` pair. On epoch roll the DEK changes, so a reset counter lives in a different keyspace — `(DEK_e, nonce=0)` and `(DEK_{e+1}, nonce=0)` are distinct pairs. The enforced invariant is therefore only within a single epoch: counter strictly monotonic, never wraps (guaranteed by the forced roll). Across epochs, reset is free.
  
-@@ -532,7 +532,7 @@ signature   u16 len, which MUST be 3373 ‖ the composite signature of CC 2.6.1.
+@@ -536,7 +536,7 @@ signature   u16 len, which MUST be 3373 ‖ the composite signature of CC 2.6.1.
  
  `double_sealed_ciphertext` is **outer-AEAD( inner-AEAD( chunk_plaintext ) ‖ trailer )**, with the 72-byte trailer of the source authentication above inside the outer seal — two independent AES-256-GCM layers (12-byte nonce + 16-byte tag, standard ring layout each). The **inner** seal is end-to-end (the epoch-DEK content seal); the **outer** seal is the per-RNS-Link transit wrap (a relay sees the outer layer only, never plaintext — the [CC 5.3.3.10 E1](#5.3.3.10) two-layer posture). Both nonces are **deterministic** (no nonce is transmitted — every holder recomputes; collision-safety rides the [CC 5.3.3.2](#5.3.3.2) single-sender-per-`(stream_id, epoch)` invariant).
  
@@ -98,7 +98,7 @@ index 356d293..9820d70 100644
  
  ```
  outer_nonce = SHA-256( b"CIRIS-AV-OUTER-V1" ‖ link_id ‖ link_seq_be8 )[0..12]
-@@ -540,9 +540,15 @@ outer_nonce = SHA-256( b"CIRIS-AV-OUTER-V1" ‖ link_id ‖ link_seq_be8 )[0..12
+@@ -544,9 +544,15 @@ outer_nonce = SHA-256( b"CIRIS-AV-OUTER-V1" ‖ link_id ‖ link_seq_be8 )[0..12
  
  The label bytes (`b"CIRIS-AV-OUTER-V1"`, ASCII, no terminator) are a **domain separator pinned by this section**. `link_seq` is `u64` **big-endian** and monotonic per outer key on an RNS Link: one counter for each pair of link and outer key, and one outer key is never live for two streams (transit replay guard).
  
@@ -116,7 +116,7 @@ index 356d293..9820d70 100644
  
  #### 5.3.3.8 `per-stream` — Per-stream log + stream-root (normative)
  
-@@ -550,13 +556,19 @@ The label bytes (`b"CIRIS-AV-OUTER-V1"`, ASCII, no terminator) are a **domain se
+@@ -554,13 +560,19 @@ The label bytes (`b"CIRIS-AV-OUTER-V1"`, ASCII, no terminator) are a **domain se
  
  A stream is its own log, and its chunks are the leaves. The log is the producer's. It is what makes a producer accountable for what it streamed: each signed head commits the producer to a single chunk history. The root is the [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) Merkle root over the first `tree_size` leaves. Each leaf is the chunk's SHA-256 in `seq` order, hashed under the `0x00` prefix, and each inner node is hashed under the `0x01` prefix.
  
@@ -137,7 +137,7 @@ index 356d293..9820d70 100644
  | `tree_size` | the count of chunks the root covers, at least 1 |
  | `root` | the Merkle root over the first `tree_size` leaves |
  | `sealed` | optional, and true on the head that seals the stream |
-@@ -591,7 +603,7 @@ A stream's head row is placed at the scope of the stream it heads and is served
+@@ -595,7 +607,7 @@ A stream's head row is placed at the scope of the stream it heads and is served
  
  Two heads of one stream at one tree size with different roots are the producer's equivocation, and both carry its signature. The quorum is a strict majority of the services named, so two such heads are never both published unless one service registered both. That is the **anti-equivocation guarantee**: once a published head covers chunk K, a producer cannot show a different chunk K to different subscribers, nor rewrite what a published head covers. It holds while every service checks consistency before it registers; a service that registers two heads of one tree size breaks it, and its two Receipts name it.
  
@@ -147,23 +147,23 @@ index 356d293..9820d70 100644
  **Incremental verify.** A subscriber verifies chunk K's inclusion against the nearest held head at `tree_size` greater than K, by an inclusion proof under that head's `root`. No commitment structure is needed beyond the chunks' own hashes and the stream's heads.
  
 diff --git a/constitution/part_8_appendices.md b/constitution/part_8_appendices.md
-index eca1e2b..e3020d5 100644
+index 535c5ba5..2ebde65f 100644
 --- a/constitution/part_8_appendices.md
 +++ b/constitution/part_8_appendices.md
-@@ -294,7 +294,7 @@ The first table is settled. Each of its rows names the gap, its terminal status,
+@@ -309,7 +309,7 @@ The first table is settled. Each of its rows names the gap, its terminal status,
  | A moderator's warning and a block for the room ([CC 4.5.13](part_4_composition_governance.md#4.5.13)) | **OPEN.** The text names a warning and a block for the room among what one signature of a `moderate` holder resolves, and among what a lift undoes. No family carries a warning, a block for the room or the lift of either. The nearest act a row carries is a quarantine withhold naming a member ([CC 3.1.9.2](part_3_the_namespace.md#3.1.9.2)), and it takes `slash`. Whether a block for the room is that act or a second one is undecided. |
- | A report a moderator answered ([CC 4.5.13](part_4_composition_governance.md#4.5.13)) | **OPEN.** A moderator's withhold inside a report's window resolves the report, and the fallback fires only on a moderator's absence. Read alone, the outcome ladder's hard-removal row removes an item whose withhold its signer later takes back, since no keep-decision and no vote were counted in the window. The reading under design has four parts. A withhold that counts answers every report of its item, and an answered report is never removed for want of votes. The item is shown again when the withhold's signer takes it back. It stays behind the consent gate when the members lift the withhold, or when the withhold falls with its signer's seat. A report that has the release in its past is a new matter. No reference implementation computes whether a report was answered. |
+ | A report a moderator answered ([CC 4.5.13](part_4_composition_governance.md#4.5.13)) | **OPEN in part.** CC 4.5.13 states the rule: what answers a report, when a moderator's act counts, and what each end of a withhold makes of the item. No model in this repository checks it, and the door model of a report reads a moderator's approve-to-keep as the only act of a moderator. The reference kernel's model of it is not among the vendored models. |
  | A deputy under a community duty ([CC 4.4.3.19](part_4_composition_governance.md#4.4.3.19), [CC 4.5.4](part_4_composition_governance.md#4.5.4), [CC 4.5.5](part_4_composition_governance.md#4.5.5)) | **OPEN.** A deputy's act counts under the seat its edge hangs from, and the edge ends with that seat or by its own withdrawal. CC 4.4.3.19 says the edge also lapses at the end it states, and no sentence says which instant that end is read against. No reference implementation counts a deputy's act. |
 -| A chunk's position in a stream's log ([CC 5.3.3.1](part_5_transport_substrate.md#5.3.3.1), [CC 5.3.3.8](part_5_transport_substrate.md#5.3.3.8), [CC 5.3.3.11](part_5_transport_substrate.md#5.3.3.11)) | **OPEN.** The seal's counter restarts with each epoch, and a log's leaves run over every epoch of the stream. No sentence gives a chunk's position K from its epoch and its counter. A chunk sealed and never sent leaves a gap in what a subscriber receives, and no sentence says whether it is a leaf. No reference implementation builds the log of an A/V stream. |
 +| A chunk's position in a stream's log ([CC 5.3.3.1](part_5_transport_substrate.md#5.3.3.1), [CC 5.3.3.8](part_5_transport_substrate.md#5.3.3.8), [CC 5.3.3.11](part_5_transport_substrate.md#5.3.3.11)) | **CLOSED-RULE / STAGED-BUILD** by [CC 5.3.3.8](part_5_transport_substrate.md#5.3.3.8). A log runs over the stream's epochs in order and within an epoch by the seal's counter. A chunk's position K is the count of chunks sealed in every earlier epoch plus its counter. Every sealed chunk is a leaf, sent or not, and the head at an epoch boundary records where the epoch ends. No reference implementation builds the log of an A/V stream. The keeping of a call is the first to need it ([CC 5.3.3.7](part_5_transport_substrate.md#5.3.3.7)). |
- 
- **What the rule tables leave unstated.** Each item below is a class of limit in the tables that apply the text, and no sentence of the text answers it. Each lies outside this text's surface until a sentence states it.
- 
+ | An agent's further keys ([CC 3.3.6](part_3_the_namespace.md#3.3.6), [CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7)) | **OPEN.** The owner of an agent adds a key to it and evicts one by a single row of one key, with no window. A person's own roster refuses a lone eviction with no window. No model in this repository checks the rule, and no kernel and no verifier computes it: the reference store composes it from their answers. The reference kernel's first model of it is not among the vendored models. Whether a row of an added key counts is read in that row's own past and against each end of the adding owner's binding, and no reference implementation reads it so. The reference kernel seats a key from a row that the agent's own key authors, and its seat rule is handed no class. The reference store reads such a key as nobody's, by a reading of its own. It does not type a key added to an agent as a machine's where that key has no record of its own, since it reads no occurrence for a key's kind. |
+ | An agent's first key and its owner ([CC 3.3.6](part_3_the_namespace.md#3.3.6), [CC 3.2](part_3_the_namespace.md#3.2)) | **OPEN.** An agent's first key record does not name its owner. So a binding that somebody else who holds that key signs and cosigns cannot be told from the owner's by any row a reader holds, and each add is read by its own past. Whoever holds the first key can therefore end the agent, and the remedy is a new agent under a new first key. A member of the record that names the owner when the key is made would decide it. No such member exists, and no model of one. |
+ | A Commit of a leaf that has ended ([CC 5.1](part_5_transport_substrate.md#5.1)) | **OPEN.** CC 5.1 states the rule, and a model in this repository checks it over every set of rows a reader may hold. That model is given which Commit is a reader's start, so it does not check that a case of a start asks with the ends read. No reference kernel computes it. The reference kernel reads a Commit at the roster head it names, so a Commit that a removed member's leaf sends under an older head still stands. It forks the group and spends the KeyPackages it names. The reference kernel does refuse a new key under an epoch whose head lags a removal. The reference kernel reads the end of a device's key in a Commit's own past, and the reference store carries a kernel that reads it in every Commit. So in the reference store a held removal that does not reach the device's vouch ends that vouch for every Commit, and other members' Commits that carried the leaf stop standing. The reference store hands the kernel's answer on, and no reference transport realises an end on its own line before it asks to be added again. |
 diff --git a/formal/derivation/refusal_tokens_review.tsv b/formal/derivation/refusal_tokens_review.tsv
-index 433ebb5..2479cb9 100644
+index e1dab40c..4adbdcf5 100644
 --- a/formal/derivation/refusal_tokens_review.tsv
 +++ b/formal/derivation/refusal_tokens_review.tsv
-@@ -173,6 +173,7 @@ bytes_in_row	refusal	3.1.3.3	a request for a small file's bytes as a blob; the b
+@@ -174,6 +174,7 @@ bytes_in_row	refusal	3.1.3.3	a request for a small file's bytes as a blob; the b
  bytes_not_held	refusal	3.1.3.3	the offering node does not hold the bytes
  call_argument_unrepresentable	refusal		the text says refused
  call_fingerprint	not_a_token		payload or envelope member
@@ -172,134 +172,134 @@ index 433ebb5..2479cb9 100644
  canonical_bytes_v3	not_a_token		registry or manifest member, or a file name
  canonical_hash	not_a_token		payload or envelope member
 diff --git a/manifests/refusal_tokens.tsv b/manifests/refusal_tokens.tsv
-index 99e9253..bdc9103 100644
+index 77753e7a..f1fcfa1b 100644
 --- a/manifests/refusal_tokens.tsv
 +++ b/manifests/refusal_tokens.tsv
 @@ -1,16 +1,16 @@
  token	kind	section	part_line	sentence
--CANONICAL_BYTES_VIOLATION	http_code	5.3.6.1	p5:926	400 | `CANONICAL_BYTES_VIOLATION` | Date-time / hex / encoding doesn't match [CC 2.6.1.2](part_2_the_grammar.md#2.6.1.2), [CC 2.6.2](part_2_the_grammar.md#2.6.2) or [CC 2.6.3](part_2_the_grammar.md#2.6.3), or, for an earlier-form object, [CC 8.11.10](part_8_appendices.md#8.11.10) or [CC 8.11.11](part_8_appendices.md#8.11.11)
--CLOCK_SKEW_VIOLATION	http_code	5.3.6.1	p5:932	422 | `CLOCK_SKEW_VIOLATION` | `asserted_at` or `signed_at` exceeds [CC 2.6.7](part_2_the_grammar.md#2.6.7) ±5 minute tolerance
--ENVELOPE_TOO_LARGE	http_code	5.3.6.1	p5:934	413 | `ENVELOPE_TOO_LARGE` | A payload's deterministic encoding exceeds the [CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6) 1 MiB bound, or the octets buffered reach the write path's intake ceiling before the parse completes. Raised at **every** write path (HTTP body, capsule, FFI, tier-ingest), not only at an HTTP gate — the CC 2.6.1.6 rule is an admission bound, not a transport limit. The reason of the refusal is `envelope_too_large` on every write path ([CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6)), and this code is how the HTTP surface carries it.
--IDEMPOTENT_CONFLICT	http_code	5.3.6.1	p5:930	409 | `IDEMPOTENT_CONFLICT` | Replay detected: a request already answered arrives again with different content
--INTERNAL_ERROR	http_code	5.3.6.1	p5:936	500 | `INTERNAL_ERROR` | Server-side fault; request_id usable for support
--MALFORMED_REQUEST	http_code	5.3.6.1	p5:925	400 | `MALFORMED_REQUEST` | Invalid JSON, missing required field, bad field type
--NOT_FOUND	http_code	5.3.6.1	p5:929	404 | `NOT_FOUND` | Generic resource not found (build, partner, key)
--RATE_LIMITED	http_code	5.3.6.1	p5:935	429 | `RATE_LIMITED` | `Retry-After` a constant, never read from the limited key's state; a refusal under load carries referrals ([CC 5.4.3](#5.4.3))
--RECEIPT_QUORUM_NOT_MET	http_code	5.3.6.1	p5:933	422 | `RECEIPT_QUORUM_NOT_MET` | Fewer counted Receipts are held for the head than its `receipt_quorum` ([CC 5.3.1](#5.3.1))
--RESERVED_PREFIX_VIOLATION	http_code	5.3.6.1	p5:928	403 | `RESERVED_PREFIX_VIOLATION` | Producer attempted to emit under a reserved prefix without authority per [CC 3.4](part_3_the_namespace.md#3.4)
--SIGNATURE_VERIFICATION_FAILED	http_code	5.3.6.1	p5:931	422 | `SIGNATURE_VERIFICATION_FAILED` | The composite signature failed to verify; it is one signature ([CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7))
--SUBSTRATE_LAGGING	http_code	5.3.6.1	p5:937	503 | `SUBSTRATE_LAGGING` | Substrate replication lag exceeds liveness bound
-+CANONICAL_BYTES_VIOLATION	http_code	5.3.6.1	p5:938	400 | `CANONICAL_BYTES_VIOLATION` | Date-time / hex / encoding doesn't match [CC 2.6.1.2](part_2_the_grammar.md#2.6.1.2), [CC 2.6.2](part_2_the_grammar.md#2.6.2) or [CC 2.6.3](part_2_the_grammar.md#2.6.3), or, for an earlier-form object, [CC 8.11.10](part_8_appendices.md#8.11.10) or [CC 8.11.11](part_8_appendices.md#8.11.11)
-+CLOCK_SKEW_VIOLATION	http_code	5.3.6.1	p5:944	422 | `CLOCK_SKEW_VIOLATION` | `asserted_at` or `signed_at` exceeds [CC 2.6.7](part_2_the_grammar.md#2.6.7) ±5 minute tolerance
-+ENVELOPE_TOO_LARGE	http_code	5.3.6.1	p5:946	413 | `ENVELOPE_TOO_LARGE` | A payload's deterministic encoding exceeds the [CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6) 1 MiB bound, or the octets buffered reach the write path's intake ceiling before the parse completes. Raised at **every** write path (HTTP body, capsule, FFI, tier-ingest), not only at an HTTP gate — the CC 2.6.1.6 rule is an admission bound, not a transport limit. The reason of the refusal is `envelope_too_large` on every write path ([CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6)), and this code is how the HTTP surface carries it.
-+IDEMPOTENT_CONFLICT	http_code	5.3.6.1	p5:942	409 | `IDEMPOTENT_CONFLICT` | Replay detected: a request already answered arrives again with different content
-+INTERNAL_ERROR	http_code	5.3.6.1	p5:948	500 | `INTERNAL_ERROR` | Server-side fault; request_id usable for support
-+MALFORMED_REQUEST	http_code	5.3.6.1	p5:937	400 | `MALFORMED_REQUEST` | Invalid JSON, missing required field, bad field type
-+NOT_FOUND	http_code	5.3.6.1	p5:941	404 | `NOT_FOUND` | Generic resource not found (build, partner, key)
-+RATE_LIMITED	http_code	5.3.6.1	p5:947	429 | `RATE_LIMITED` | `Retry-After` a constant, never read from the limited key's state; a refusal under load carries referrals ([CC 5.4.3](#5.4.3))
-+RECEIPT_QUORUM_NOT_MET	http_code	5.3.6.1	p5:945	422 | `RECEIPT_QUORUM_NOT_MET` | Fewer counted Receipts are held for the head than its `receipt_quorum` ([CC 5.3.1](#5.3.1))
-+RESERVED_PREFIX_VIOLATION	http_code	5.3.6.1	p5:940	403 | `RESERVED_PREFIX_VIOLATION` | Producer attempted to emit under a reserved prefix without authority per [CC 3.4](part_3_the_namespace.md#3.4)
-+SIGNATURE_VERIFICATION_FAILED	http_code	5.3.6.1	p5:943	422 | `SIGNATURE_VERIFICATION_FAILED` | The composite signature failed to verify; it is one signature ([CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7))
-+SUBSTRATE_LAGGING	http_code	5.3.6.1	p5:949	503 | `SUBSTRATE_LAGGING` | Substrate replication lag exceeds liveness bound
+-CANONICAL_BYTES_VIOLATION	http_code	5.3.6.1	p5:930	400 | `CANONICAL_BYTES_VIOLATION` | Date-time / hex / encoding doesn't match [CC 2.6.1.2](part_2_the_grammar.md#2.6.1.2), [CC 2.6.2](part_2_the_grammar.md#2.6.2) or [CC 2.6.3](part_2_the_grammar.md#2.6.3), or, for an earlier-form object, [CC 8.11.10](part_8_appendices.md#8.11.10) or [CC 8.11.11](part_8_appendices.md#8.11.11)
+-CLOCK_SKEW_VIOLATION	http_code	5.3.6.1	p5:936	422 | `CLOCK_SKEW_VIOLATION` | `asserted_at` or `signed_at` exceeds [CC 2.6.7](part_2_the_grammar.md#2.6.7) ±5 minute tolerance
+-ENVELOPE_TOO_LARGE	http_code	5.3.6.1	p5:938	413 | `ENVELOPE_TOO_LARGE` | A payload's deterministic encoding exceeds the [CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6) 1 MiB bound, or the octets buffered reach the write path's intake ceiling before the parse completes. Raised at **every** write path (HTTP body, capsule, FFI, tier-ingest), not only at an HTTP gate — the CC 2.6.1.6 rule is an admission bound, not a transport limit. The reason of the refusal is `envelope_too_large` on every write path ([CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6)), and this code is how the HTTP surface carries it.
+-IDEMPOTENT_CONFLICT	http_code	5.3.6.1	p5:934	409 | `IDEMPOTENT_CONFLICT` | Replay detected: a request already answered arrives again with different content
+-INTERNAL_ERROR	http_code	5.3.6.1	p5:940	500 | `INTERNAL_ERROR` | Server-side fault; request_id usable for support
+-MALFORMED_REQUEST	http_code	5.3.6.1	p5:929	400 | `MALFORMED_REQUEST` | Invalid JSON, missing required field, bad field type
+-NOT_FOUND	http_code	5.3.6.1	p5:933	404 | `NOT_FOUND` | Generic resource not found (build, partner, key)
+-RATE_LIMITED	http_code	5.3.6.1	p5:939	429 | `RATE_LIMITED` | `Retry-After` a constant, never read from the limited key's state; a refusal under load carries referrals ([CC 5.4.3](#5.4.3))
+-RECEIPT_QUORUM_NOT_MET	http_code	5.3.6.1	p5:937	422 | `RECEIPT_QUORUM_NOT_MET` | Fewer counted Receipts are held for the head than its `receipt_quorum` ([CC 5.3.1](#5.3.1))
+-RESERVED_PREFIX_VIOLATION	http_code	5.3.6.1	p5:932	403 | `RESERVED_PREFIX_VIOLATION` | Producer attempted to emit under a reserved prefix without authority per [CC 3.4](part_3_the_namespace.md#3.4)
+-SIGNATURE_VERIFICATION_FAILED	http_code	5.3.6.1	p5:935	422 | `SIGNATURE_VERIFICATION_FAILED` | The composite signature failed to verify; it is one signature ([CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7))
+-SUBSTRATE_LAGGING	http_code	5.3.6.1	p5:941	503 | `SUBSTRATE_LAGGING` | Substrate replication lag exceeds liveness bound
++CANONICAL_BYTES_VIOLATION	http_code	5.3.6.1	p5:942	400 | `CANONICAL_BYTES_VIOLATION` | Date-time / hex / encoding doesn't match [CC 2.6.1.2](part_2_the_grammar.md#2.6.1.2), [CC 2.6.2](part_2_the_grammar.md#2.6.2) or [CC 2.6.3](part_2_the_grammar.md#2.6.3), or, for an earlier-form object, [CC 8.11.10](part_8_appendices.md#8.11.10) or [CC 8.11.11](part_8_appendices.md#8.11.11)
++CLOCK_SKEW_VIOLATION	http_code	5.3.6.1	p5:948	422 | `CLOCK_SKEW_VIOLATION` | `asserted_at` or `signed_at` exceeds [CC 2.6.7](part_2_the_grammar.md#2.6.7) ±5 minute tolerance
++ENVELOPE_TOO_LARGE	http_code	5.3.6.1	p5:950	413 | `ENVELOPE_TOO_LARGE` | A payload's deterministic encoding exceeds the [CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6) 1 MiB bound, or the octets buffered reach the write path's intake ceiling before the parse completes. Raised at **every** write path (HTTP body, capsule, FFI, tier-ingest), not only at an HTTP gate — the CC 2.6.1.6 rule is an admission bound, not a transport limit. The reason of the refusal is `envelope_too_large` on every write path ([CC 2.6.1.6](part_2_the_grammar.md#2.6.1.6)), and this code is how the HTTP surface carries it.
++IDEMPOTENT_CONFLICT	http_code	5.3.6.1	p5:946	409 | `IDEMPOTENT_CONFLICT` | Replay detected: a request already answered arrives again with different content
++INTERNAL_ERROR	http_code	5.3.6.1	p5:952	500 | `INTERNAL_ERROR` | Server-side fault; request_id usable for support
++MALFORMED_REQUEST	http_code	5.3.6.1	p5:941	400 | `MALFORMED_REQUEST` | Invalid JSON, missing required field, bad field type
++NOT_FOUND	http_code	5.3.6.1	p5:945	404 | `NOT_FOUND` | Generic resource not found (build, partner, key)
++RATE_LIMITED	http_code	5.3.6.1	p5:951	429 | `RATE_LIMITED` | `Retry-After` a constant, never read from the limited key's state; a refusal under load carries referrals ([CC 5.4.3](#5.4.3))
++RECEIPT_QUORUM_NOT_MET	http_code	5.3.6.1	p5:949	422 | `RECEIPT_QUORUM_NOT_MET` | Fewer counted Receipts are held for the head than its `receipt_quorum` ([CC 5.3.1](#5.3.1))
++RESERVED_PREFIX_VIOLATION	http_code	5.3.6.1	p5:944	403 | `RESERVED_PREFIX_VIOLATION` | Producer attempted to emit under a reserved prefix without authority per [CC 3.4](part_3_the_namespace.md#3.4)
++SIGNATURE_VERIFICATION_FAILED	http_code	5.3.6.1	p5:947	422 | `SIGNATURE_VERIFICATION_FAILED` | The composite signature failed to verify; it is one signature ([CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7))
++SUBSTRATE_LAGGING	http_code	5.3.6.1	p5:953	503 | `SUBSTRATE_LAGGING` | Substrate replication lag exceeds liveness bound
  acceptance_by_grantee	concludes_nothing	3.1.2.1	p3:148	`acceptance_by_grantee` | the acceptance is signed by the grantee's own key
  acceptance_not_by_owner	concludes_nothing	3.1.2.1	p3:149	`acceptance_not_by_owner` | the acceptance's signer is not the owner of the grantee's key
  acceptance_other_binding	concludes_nothing	3.1.2.1	p3:155	`acceptance_other_binding` | the acceptance cites no owner-binding of the grantee's key, or cites two, or the one it cites is ended or is another owner's
 @@ -93,6 +93,7 @@ build_row_stands_on_nothing	concludes_nothing	3.1.2.1	p3:154	`build_row_stands_o
  bytes_in_row	refusal	3.1.3.3	p3:481	A request for its bytes as a blob is answered `bytes_in_row`, and neither gate is asked.
  bytes_not_held	refusal	3.1.3.3	p3:477	Where the node does not hold the bytes, it is refused, `bytes_not_held`.
- call_argument_unrepresentable	refusal	2.7.11	p2:2707	`call_argument_unrepresentable` | no fingerprint, not dispatched | an argument's integer or mantissa outside CBOR's integer range
-+call_keeping_forbidden	refusal	5.3.3.7	p5:549	A publisher asked to keep a stream where the reading is `forbidden` refuses the keeping by name, `call_keeping_forbidden`, and publishes the stream unkept, so the call goes on.
+ call_argument_unrepresentable	refusal	2.7.11	p2:2770	`call_argument_unrepresentable` | no fingerprint, not dispatched | an argument's integer or mantissa outside CBOR's integer range
++call_keeping_forbidden	refusal	5.3.3.7	p5:553	A publisher asked to keep a stream where the reading is `forbidden` refuses the keeping by name, `call_keeping_forbidden`, and publishes the stream unkept, so the call goes on.
  census_composite_below_k	refusal	6.1.9	p6:376	The door refuses a composite with fewer than **k = 10** sources (`census_composite_below_k`).
  census_composite_duplicate_period	concludes_nothing	3.1.3	p3:293	Two composites for one class and period, from any seat, are contested, and neither counts while they differ (`census_composite_duplicate_period`).
  census_composite_mass_total_mismatch	refusal	3.1.3	p3:293	Refusals: `census_composite_below_k` (`source_count < 10`), `census_composite_mass_total_mismatch` (a field's cells do not sum to `mass_total`), `aggregation_meta_dominated`, `aggregation_meta_multiplicity`.
 @@ -268,7 +269,7 @@ licensure_authority_locked	concludes_nothing	2.4.1.3	p2:472	Such a row concludes
  licensure_delegator_not_authority	concludes_nothing	2.4.1.3	p2:472	The one failure on the `license` scope itself is an issuance whose delegator chain does not resolve to `A`: it concludes nothing, reason **`licensure_delegator_not_authority`**, and waits where a link is not held.
  lifts_on_own_end	refusal	2.4.1.1	p2:353	`lifts` on such an end is refused, `lifts_on_own_end`.
- lineage_head_lags_roster	report	3.2	p3:1487	- **(ii)** A key revocation of a holder or a seat that is older than one cadence, and that no later bundle answers, marks the lineage's head **lagging** (`lineage_head_lags_roster`).
--link_required	refusal	5.3.3.10	p5:685	An end that holds a contact secret for a peer MUST refuse every session with that peer that did not confirm under it, from the trade on, `link_required`.
-+link_required	refusal	5.3.3.10	p5:697	An end that holds a contact secret for a peer MUST refuse every session with that peer that did not confirm under it, from the trade on, `link_required`.
+ lineage_head_lags_roster	report	3.2	p3:1488	- **(ii)** A key revocation of a holder or a seat that is older than one cadence, and that no later bundle answers, marks the lineage's head **lagging** (`lineage_head_lags_roster`).
+-link_required	refusal	5.3.3.10	p5:689	An end that holds a contact secret for a peer MUST refuse every session with that peer that did not confirm under it, from the trade on, `link_required`.
++link_required	refusal	5.3.3.10	p5:701	An end that holds a contact secret for a peer MUST refuse every session with that peer that did not confirm under it, from the trade on, `link_required`.
+ machine_key_under_person	detail	2.6.1.7	p2:1969	It is Invalid too, with the detail `machine_key_under_person`, where the key's own word types it `node` or `agent` and `iss` is a person's.
  membership_acceptance_mismatch	concludes_nothing	3.1.3.2	p3:383	- terminal `membership_acceptance_mismatch` (group or role);
  membership_acceptance_unresolved	hold	3.1.3.2	p3:378	- RETRYABLE `membership_acceptance_unresolved` (no acceptance held yet — rows arrive out of order);
- membership_acceptance_withdrawn	concludes_nothing	3.1.3.2	p3:385	- terminal `membership_acceptance_withdrawn` (the acceptance the widening names is withdrawn by K in the widening's causal past, and no decline stands there);
-@@ -284,7 +285,7 @@ membership_room_key_ended	concludes_nothing	3.1.3.2	p3:437	A seating of such a k
+@@ -285,7 +286,7 @@ membership_room_key_ended	concludes_nothing	3.1.3.2	p3:437	A seating of such a k
  membership_supersede_cannot_add	concludes_nothing	3.1.3.2	p3:387	- terminal `membership_supersede_cannot_add`.
- missing_encryption_pubkeys	detail	3.4.4	p3:2781	Payload: excluded recipient `key_id`, `reason ∈ {expired_occurrence, invalid_kem_key, missing_encryption_pubkeys}`, skipped Contribution's envelope ref.
+ missing_encryption_pubkeys	detail	3.4.4	p3:2808	Payload: excluded recipient `key_id`, `reason ∈ {expired_occurrence, invalid_kem_key, missing_encryption_pubkeys}`, skipped Contribution's envelope ref.
  missing_version_segment	refusal	3.1.7	p3:724	A dimension without it is refused with **`missing_version_segment`**, never admitted as a second leaf beside its versioned sibling.
--mls_welcome_unopened	concludes_nothing	5.4.4	p5:1156	A Welcome that does not open under the `info` and `aad` its own row gives concludes nothing at the joiner, `mls_welcome_unopened`.
-+mls_welcome_unopened	concludes_nothing	5.4.4	p5:1168	A Welcome that does not open under the `info` and `aad` its own row gives concludes nothing at the joiner, `mls_welcome_unopened`.
+-mls_welcome_unopened	concludes_nothing	5.4.4	p5:1160	A Welcome that does not open under the `info` and `aad` its own row gives concludes nothing at the joiner, `mls_welcome_unopened`.
++mls_welcome_unopened	concludes_nothing	5.4.4	p5:1172	A Welcome that does not open under the `info` and `aad` its own row gives concludes nothing at the joiner, `mls_welcome_unopened`.
  namespace_dimension_case_malformed	refusal	3.1.7	p3:713	A value carrying any other byte is refused with **`namespace_dimension_case_malformed`**, never folded (the P1 rule: reject, do NOT case-fold).
  namespace_family_unregistered	refusal	3.1.7	p3:681	A substrate observing emission on a family with no registry row (provisional or ratified) MUST surface it as a conformance failure (`namespace_family_unregistered`), never admit-and-wait.
  namespace_private_use_not_federatable	refusal	3.1.7	p3:687	Private-use families MUST NOT admit at federation tier under any authority (refusal token **`namespace_private_use_not_federatable`**).
-@@ -296,11 +297,11 @@ not_in_force	detail	2.6.1.13	p2:2124	Its second detail is the cause, `not_in_for
+@@ -297,11 +298,11 @@ not_in_force	detail	2.6.1.13	p2:2185	Its second detail is the cause, `not_in_for
  novel_context	hard_case	3.1.9.4	p3:901	Canonical kinds: `legal_hold_set` / `legal_hold_lifted` / `legal_hold_violation_attempt` (a `legal_hold` on a retirement record set, lifted, or a deletion attempted against a held scope — [CC 7.5.5](part_7_lifecycle_stewardship.md#7.5.5), [CC 4.4.3.12](part_4_composition_governance.md#4.4.3.12)), `vote_variance` (vote variance exceeded threshold at truth-grounding resolution), `resolution_time` (truth-grounding took > P75 of cell's distribution), `moderation_filed` (substantive ModerationEvent filed), `community_unmoderated` ([CC 4.5.4](part_4_composition_governance.md#4.5.4) — no active `moderate`-holder; group quiescing), `watchlist_enabled:{group}` ([CC 4.5.7](part_4_composition_governance.md#4.5.7) — a content-watchlist was turned on: who + which list), `watchlist_match:{group}` ([CC 4.5.7](part_4_composition_governance.md#4.5.7) — a watchlist match fired), `novel_context` (no precedent in attestation graph), `sla_breach_unattested` (per `fidelity:explainability_sla:{tier}` composition), `unresolved_consent` (consent boundary unclear), `deletion_window_breach` (an envelope `deletion_window` lapsed with the row still present and no proof of deletion — substrate-observed evidence, never a verdict; semantics at [CC 3.3.1](part_3_the_namespace.md#3.3.1) D1–D4).
- occurrence_mixes_person_and_machine	concludes_nothing	3.3.6	p3:2168	An occurrence that places a `node` or `agent` key under a `user` or `accord_holder` identity, or the reverse, concludes nothing, `occurrence_mixes_person_and_machine`.
- occurrence_transport_not_node	refusal	3.3.6.2	p3:2220	An occurrence of any other key that carries one is refused at admission, `occurrence_transport_not_node`.
--onion_cover_not_final	refusal	5.4.6	p5:1339	A block that carries `COVER` without `FINAL`, or with `MAILBOX` or `FETCH`, is refused, `onion_cover_not_final`, and nothing is forwarded.
-+onion_cover_not_final	refusal	5.4.6	p5:1351	A block that carries `COVER` without `FINAL`, or with `MAILBOX` or `FETCH`, is refused, `onion_cover_not_final`, and nothing is forwarded.
- onion_hop_ml_kem_768_reuse	refusal	3.3.6.2	p3:2262	The token is `onion_hop_ml_kem_768_reuse` for the first half and `onion_hop_x25519_reuse` for the second.
- onion_hop_x25519_reuse	refusal	3.3.6.2	p3:2262	The token is `onion_hop_ml_kem_768_reuse` for the first half and `onion_hop_x25519_reuse` for the second.
--onion_tier_unavailable_floor	report	5.4.6	p5:1370	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
--onion_tier_unavailable_liveness	report	5.4.6	p5:1370	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
-+onion_tier_unavailable_floor	report	5.4.6	p5:1382	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
-+onion_tier_unavailable_liveness	report	5.4.6	p5:1382	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
+ occurrence_mixes_person_and_machine	concludes_nothing	3.3.6	p3:2181	An occurrence that places a `node` or `agent` key under a `user` or `accord_holder` identity, or the reverse, concludes nothing, `occurrence_mixes_person_and_machine`.
+ occurrence_transport_not_node	refusal	3.3.6.2	p3:2247	An occurrence of any other key that carries one is refused at admission, `occurrence_transport_not_node`.
+-onion_cover_not_final	refusal	5.4.6	p5:1345	A block that carries `COVER` without `FINAL`, or with `MAILBOX` or `FETCH`, is refused, `onion_cover_not_final`, and nothing is forwarded.
++onion_cover_not_final	refusal	5.4.6	p5:1357	A block that carries `COVER` without `FINAL`, or with `MAILBOX` or `FETCH`, is refused, `onion_cover_not_final`, and nothing is forwarded.
+ onion_hop_ml_kem_768_reuse	refusal	3.3.6.2	p3:2289	The token is `onion_hop_ml_kem_768_reuse` for the first half and `onion_hop_x25519_reuse` for the second.
+ onion_hop_x25519_reuse	refusal	3.3.6.2	p3:2289	The token is `onion_hop_ml_kem_768_reuse` for the first half and `onion_hop_x25519_reuse` for the second.
+-onion_tier_unavailable_floor	report	5.4.6	p5:1376	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
+-onion_tier_unavailable_liveness	report	5.4.6	p5:1376	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
++onion_tier_unavailable_floor	report	5.4.6	p5:1388	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
++onion_tier_unavailable_liveness	report	5.4.6	p5:1388	The tier is available at a node when the floor holds on the deal (else `onion_tier_unavailable_floor`) and at least three relays per layer are answering (else `onion_tier_unavailable_liveness`).
  own_receipt_pending	hold	3.1.3.3	p3:477	Where only its own receipt is missing, the offer waits, `own_receipt_pending`.
  owner_binding_not_an_affiliation	concludes_nothing	3.2	p3:1299	A binding whose `on_behalf_of` names a group that is no affiliation is admitted and concludes nothing, `owner_binding_not_an_affiliation`.
  owner_binding_other_key	concludes_nothing	3.1.2.1	p3:153	`owner_binding_other_key` | the owner-binding the acceptance rests on names another key than the grantee's
-@@ -345,37 +346,37 @@ row_invalid	detail	2.6.1.11	p2:2034	Its details are `row_invalid`, `row_signer`,
- row_signer	detail	2.6.1.11	p2:2034	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
- scope_missing_infra	detail	2.6.1.11	p2:2046	`scope_missing_infra` | `scope` lacks `infra:attest` or `infra:serve`
+@@ -346,37 +347,37 @@ row_invalid	detail	2.6.1.11	p2:2096	Its details are `row_invalid`, `row_signer`,
+ row_signer	detail	2.6.1.11	p2:2096	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
+ scope_missing_infra	detail	2.6.1.11	p2:2108	`scope_missing_infra` | `scope` lacks `infra:attest` or `infra:serve`
  score_outside_declared_polarity	refusal	3.1.5.4	p3:645	The score is one of exactly two points, −1 or −0.5, and a row outside them is refused `score_outside_declared_polarity`.
--seal_open_failed	refusal	5.3.3.10	p5:749	- a frame of a held phase that fails to open (`seal_open_failed`) closes the link;
--seal_phase_before_promotion	refusal	5.3.3.10	p5:748	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
--seal_stale_phase	refusal	5.3.3.10	p5:747	- a phase-0 frame on a lane whose phase 0 is retired is dropped and counted as `seal_stale_phase`, and the link stays open, because such a frame is late, not forged;
--seal_unknown_phase	refusal	5.3.3.10	p5:748	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
--seal_v1_refused	refusal	5.3.3.10	p5:750	- a frame of version 0x01 (`seal_v1_refused`) closes the link.
-+seal_open_failed	refusal	5.3.3.10	p5:761	- a frame of a held phase that fails to open (`seal_open_failed`) closes the link;
-+seal_phase_before_promotion	refusal	5.3.3.10	p5:760	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
-+seal_stale_phase	refusal	5.3.3.10	p5:759	- a phase-0 frame on a lane whose phase 0 is retired is dropped and counted as `seal_stale_phase`, and the link stays open, because such a frame is late, not forged;
-+seal_unknown_phase	refusal	5.3.3.10	p5:760	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
-+seal_v1_refused	refusal	5.3.3.10	p5:762	- a frame of version 0x01 (`seal_v1_refused`) closes the link.
- seat_dial_hints_missing	detail	2.6.1.11	p2:2034	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
- seat_not_node	detail	2.6.1.11	p2:2034	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
- seat_not_withdrawable_by_conferrer	concludes_nothing	4.5.4	p4:1796	The proposer of a counted conferral does not end it alone: its lone end concludes nothing, `seat_not_withdrawable_by_conferrer` ([CC 2.7.7](part_2_the_grammar.md#2.7.7)).
- seat_opted_out	detail	2.6.1.11	p2:2034	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
- seat_opted_out	report	3.3.6.2	p3:2254	A serve seat carrying the marker is out of conformance (`seat_opted_out`).
- seat_record_ended	detail	2.6.1.11	p2:2034	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
--seat_without_hop_key	report	5.4.6	p5:1296	A serve node MUST NOT opt out: a seat carrying the marker is out of conformance as `seat_opted_out`, and a seat without a valid hop key as `seat_without_hop_key`.
-+seat_without_hop_key	report	5.4.6	p5:1308	A serve node MUST NOT opt out: a seat carrying the marker is out of conformance as `seat_opted_out`, and a seat without a valid hop key as `seat_without_hop_key`.
+-seal_open_failed	refusal	5.3.3.10	p5:753	- a frame of a held phase that fails to open (`seal_open_failed`) closes the link;
+-seal_phase_before_promotion	refusal	5.3.3.10	p5:752	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
+-seal_stale_phase	refusal	5.3.3.10	p5:751	- a phase-0 frame on a lane whose phase 0 is retired is dropped and counted as `seal_stale_phase`, and the link stays open, because such a frame is late, not forged;
+-seal_unknown_phase	refusal	5.3.3.10	p5:752	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
+-seal_v1_refused	refusal	5.3.3.10	p5:754	- a frame of version 0x01 (`seal_v1_refused`) closes the link.
++seal_open_failed	refusal	5.3.3.10	p5:765	- a frame of a held phase that fails to open (`seal_open_failed`) closes the link;
++seal_phase_before_promotion	refusal	5.3.3.10	p5:764	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
++seal_stale_phase	refusal	5.3.3.10	p5:763	- a phase-0 frame on a lane whose phase 0 is retired is dropped and counted as `seal_stale_phase`, and the link stays open, because such a frame is late, not forged;
++seal_unknown_phase	refusal	5.3.3.10	p5:764	- a phase of 2 or more (`seal_unknown_phase`), or a phase-1 frame before the promotion (`seal_phase_before_promotion`), closes the link;
++seal_v1_refused	refusal	5.3.3.10	p5:766	- a frame of version 0x01 (`seal_v1_refused`) closes the link.
+ seat_dial_hints_missing	detail	2.6.1.11	p2:2096	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
+ seat_not_node	detail	2.6.1.11	p2:2096	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
+ seat_not_withdrawable_by_conferrer	concludes_nothing	4.5.4	p4:1800	The proposer of a counted conferral does not end it alone: its lone end concludes nothing, `seat_not_withdrawable_by_conferrer` ([CC 2.7.7](part_2_the_grammar.md#2.7.7)).
+ seat_opted_out	detail	2.6.1.11	p2:2096	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
+ seat_opted_out	report	3.3.6.2	p3:2281	A serve seat carrying the marker is out of conformance (`seat_opted_out`).
+ seat_record_ended	detail	2.6.1.11	p2:2096	Its details are `row_invalid`, `row_signer`, `row_author_not_iss`, `holder_not_accord_holder`, `holder_not_genesis_key`, `seat_not_node`, `seat_opted_out`, `seat_record_ended`, `binding_no_transport_destination`, `binding_xwing_member`, `binding_earlier_transit_pair`, `binding_names_no_record` and `seat_dial_hints_missing`, where a serve seat's binding carries no `tcp` dial hint.
+-seat_without_hop_key	report	5.4.6	p5:1302	A serve node MUST NOT opt out: a seat carrying the marker is out of conformance as `seat_opted_out`, and a seat without a valid hop key as `seat_without_hop_key`.
++seat_without_hop_key	report	5.4.6	p5:1314	A serve node MUST NOT opt out: a seat carrying the marker is out of conformance as `seat_opted_out`, and a seat without a valid hop key as `seat_without_hop_key`.
  sender_no_receipt	refusal	3.1.3.3	p3:478	Where the sender is outside that audience or its receipt is ended, the blob is refused, `sender_no_receipt`, and is never held.
  sender_receipt_pending	hold	3.1.3.3	p3:478	Where the sender is in that row's audience and its receipt is not yet held, the blob waits, `sender_receipt_pending`, and its bytes are not held while it waits.
--serve_seat_owner_unannounced	refusal	5.4.6	p5:1188	While no such binding exists the node does not serve under the seat, refused `serve_seat_owner_unannounced`; nothing in the genesis bundle or the holders' ceremony carries or seeds the binding, which is the owner's own row.
--serve_transit_pair_rotation_before_rebind	concludes_nothing	5.3.4	p5:867	A node that receives one does not count it (`serve_transit_pair_rotation_before_rebind`).
-+serve_seat_owner_unannounced	refusal	5.4.6	p5:1200	While no such binding exists the node does not serve under the seat, refused `serve_seat_owner_unannounced`; nothing in the genesis bundle or the holders' ceremony carries or seeds the binding, which is the owner's own row.
-+serve_transit_pair_rotation_before_rebind	concludes_nothing	5.3.4	p5:879	A node that receives one does not count it (`serve_transit_pair_rotation_before_rebind`).
+-serve_seat_owner_unannounced	refusal	5.4.6	p5:1192	While no such binding exists the node does not serve under the seat, refused `serve_seat_owner_unannounced`; nothing in the genesis bundle or the holders' ceremony carries or seeds the binding, which is the owner's own row.
+-serve_transit_pair_rotation_before_rebind	concludes_nothing	5.3.4	p5:871	A node that receives one does not count it (`serve_transit_pair_rotation_before_rebind`).
++serve_seat_owner_unannounced	refusal	5.4.6	p5:1204	While no such binding exists the node does not serve under the seat, refused `serve_seat_owner_unannounced`; nothing in the genesis bundle or the holders' ceremony carries or seeds the binding, which is the owner's own row.
++serve_transit_pair_rotation_before_rebind	concludes_nothing	5.3.4	p5:883	A node that receives one does not count it (`serve_transit_pair_rotation_before_rebind`).
  session_claim_out_of_window	refusal	3.1.3.1	p3:322	A claim over the bound is refused (`session_claim_out_of_window`) and never enters the fold.
  session_renewal_mismatch	concludes_nothing	3.1.3.1	p3:324	A row that carries `held_since` keeps that place or concludes nothing, `session_renewal_mismatch`.
- statement_invalid	refusal	2.6.1.11	p2:2031	The refusals are `statement_invalid`, `statement_not_genesis_bundle`, `statement_kid_not_iss`, `statement_no_role`, `iat_mismatch` and `iat_missing`.
- statement_kid_not_iss	refusal	2.6.1.11	p2:2021	A statement under any other key is refused alone, `statement_kid_not_iss`, since a holder's key changes only by a bundle.
- statement_no_role	refusal	2.6.1.11	p2:2031	The refusals are `statement_invalid`, `statement_not_genesis_bundle`, `statement_kid_not_iss`, `statement_no_role`, `iat_mismatch` and `iat_missing`.
- statement_not_genesis_bundle	refusal	2.6.1.11	p2:2031	The refusals are `statement_invalid`, `statement_not_genesis_bundle`, `statement_kid_not_iss`, `statement_no_role`, `iat_mismatch` and `iat_missing`.
--stream_accountable_pool_below_quorum	refusal	5.3.3.8	p5:577	The producer refuses by name, `stream_accountable_pool_below_quorum`, and never falls back to best-effort silently.
--stream_head_after_seal	refusal	5.3.3.8	p5:589	`stream_head_after_seal` | the service has registered the head that seals the stream
--stream_head_epoch_regressed	refusal	5.3.3.8	p5:586	`stream_head_epoch_regressed` | `epoch` is below that of the head last registered
--stream_head_equivocation	refusal	5.3.3.8	p5:584	`stream_head_equivocation` | the service has registered a head of the stream at this `tree_size` with a different `root`
--stream_head_inconsistent	refusal	5.3.3.8	p5:587	`stream_head_inconsistent` | the consistency proof from the head last registered is absent or does not verify
--stream_head_interval_below_floor	refusal	5.3.3.8	p5:590	`stream_head_interval_below_floor` | the stream states a head interval below 30 seconds
--stream_head_prev_not_last	refusal	5.3.3.8	p5:583	`stream_head_prev_not_last` | the head names in `refs.prev` a head the service holds that is not the one it last registered for the stream
--stream_head_repeated	refusal	5.3.3.8	p5:585	`stream_head_repeated` | the service has registered a head of the stream at this `tree_size` with this `root`, and this head does not seal the stream
--stream_head_room_mismatch	refusal	5.3.3.8	p5:588	`stream_head_room_mismatch` | `room` differs from the room of the stream's binding, or from the `room` of the head last registered
-+stream_accountable_pool_below_quorum	refusal	5.3.3.8	p5:589	The producer refuses by name, `stream_accountable_pool_below_quorum`, and never falls back to best-effort silently.
-+stream_head_after_seal	refusal	5.3.3.8	p5:601	`stream_head_after_seal` | the service has registered the head that seals the stream
-+stream_head_epoch_regressed	refusal	5.3.3.8	p5:598	`stream_head_epoch_regressed` | `epoch` is below that of the head last registered
-+stream_head_equivocation	refusal	5.3.3.8	p5:596	`stream_head_equivocation` | the service has registered a head of the stream at this `tree_size` with a different `root`
-+stream_head_inconsistent	refusal	5.3.3.8	p5:599	`stream_head_inconsistent` | the consistency proof from the head last registered is absent or does not verify
-+stream_head_interval_below_floor	refusal	5.3.3.8	p5:602	`stream_head_interval_below_floor` | the stream states a head interval below 30 seconds
-+stream_head_prev_not_last	refusal	5.3.3.8	p5:595	`stream_head_prev_not_last` | the head names in `refs.prev` a head the service holds that is not the one it last registered for the stream
-+stream_head_repeated	refusal	5.3.3.8	p5:597	`stream_head_repeated` | the service has registered a head of the stream at this `tree_size` with this `root`, and this head does not seal the stream
-+stream_head_room_mismatch	refusal	5.3.3.8	p5:600	`stream_head_room_mismatch` | `room` differs from the room of the stream's binding, or from the `room` of the head last registered
+ statement_invalid	refusal	2.6.1.11	p2:2093	The refusals are `statement_invalid`, `statement_not_genesis_bundle`, `statement_kid_not_iss`, `statement_no_role`, `iat_mismatch` and `iat_missing`.
+ statement_kid_not_iss	refusal	2.6.1.11	p2:2083	A statement under any other key is refused alone, `statement_kid_not_iss`, since a holder's key changes only by a bundle.
+ statement_no_role	refusal	2.6.1.11	p2:2093	The refusals are `statement_invalid`, `statement_not_genesis_bundle`, `statement_kid_not_iss`, `statement_no_role`, `iat_mismatch` and `iat_missing`.
+ statement_not_genesis_bundle	refusal	2.6.1.11	p2:2093	The refusals are `statement_invalid`, `statement_not_genesis_bundle`, `statement_kid_not_iss`, `statement_no_role`, `iat_mismatch` and `iat_missing`.
+-stream_accountable_pool_below_quorum	refusal	5.3.3.8	p5:581	The producer refuses by name, `stream_accountable_pool_below_quorum`, and never falls back to best-effort silently.
+-stream_head_after_seal	refusal	5.3.3.8	p5:593	`stream_head_after_seal` | the service has registered the head that seals the stream
+-stream_head_epoch_regressed	refusal	5.3.3.8	p5:590	`stream_head_epoch_regressed` | `epoch` is below that of the head last registered
+-stream_head_equivocation	refusal	5.3.3.8	p5:588	`stream_head_equivocation` | the service has registered a head of the stream at this `tree_size` with a different `root`
+-stream_head_inconsistent	refusal	5.3.3.8	p5:591	`stream_head_inconsistent` | the consistency proof from the head last registered is absent or does not verify
+-stream_head_interval_below_floor	refusal	5.3.3.8	p5:594	`stream_head_interval_below_floor` | the stream states a head interval below 30 seconds
+-stream_head_prev_not_last	refusal	5.3.3.8	p5:587	`stream_head_prev_not_last` | the head names in `refs.prev` a head the service holds that is not the one it last registered for the stream
+-stream_head_repeated	refusal	5.3.3.8	p5:589	`stream_head_repeated` | the service has registered a head of the stream at this `tree_size` with this `root`, and this head does not seal the stream
+-stream_head_room_mismatch	refusal	5.3.3.8	p5:592	`stream_head_room_mismatch` | `room` differs from the room of the stream's binding, or from the `room` of the head last registered
++stream_accountable_pool_below_quorum	refusal	5.3.3.8	p5:593	The producer refuses by name, `stream_accountable_pool_below_quorum`, and never falls back to best-effort silently.
++stream_head_after_seal	refusal	5.3.3.8	p5:605	`stream_head_after_seal` | the service has registered the head that seals the stream
++stream_head_epoch_regressed	refusal	5.3.3.8	p5:602	`stream_head_epoch_regressed` | `epoch` is below that of the head last registered
++stream_head_equivocation	refusal	5.3.3.8	p5:600	`stream_head_equivocation` | the service has registered a head of the stream at this `tree_size` with a different `root`
++stream_head_inconsistent	refusal	5.3.3.8	p5:603	`stream_head_inconsistent` | the consistency proof from the head last registered is absent or does not verify
++stream_head_interval_below_floor	refusal	5.3.3.8	p5:606	`stream_head_interval_below_floor` | the stream states a head interval below 30 seconds
++stream_head_prev_not_last	refusal	5.3.3.8	p5:599	`stream_head_prev_not_last` | the head names in `refs.prev` a head the service holds that is not the one it last registered for the stream
++stream_head_repeated	refusal	5.3.3.8	p5:601	`stream_head_repeated` | the service has registered a head of the stream at this `tree_size` with this `root`, and this head does not seal the stream
++stream_head_room_mismatch	refusal	5.3.3.8	p5:604	`stream_head_room_mismatch` | `room` differs from the room of the stream's binding, or from the `room` of the head last registered
  subject_outside_audience	concludes_nothing	2.1	p2:94	A row naming a key outside its audience concludes nothing, since the check reads the roster at the head the row names; the reason reported is `subject_outside_audience`.
- suite_refused	refusal	2.6.1.13	p2:2124	It refuses it at the door, `suite_refused`, and stores nothing of it.
- takedown_unauthorised	refusal	3.4.7	p3:2903	`takedown_notice:{basis}`, the legal bases | the holder of the duty over the target | `takedown` | the content's subject, or the community's authority set | `takedown_unauthorised`
+ suite_refused	refusal	2.6.1.13	p2:2185	It refuses it at the door, `suite_refused`, and stores nothing of it.
+ takedown_unauthorised	refusal	3.4.7	p3:2930	`takedown_notice:{basis}`, the legal bases | the holder of the duty over the target | `takedown` | the content's subject, or the community's authority set | `takedown_unauthorised`
 -- 
 2.43.0
 

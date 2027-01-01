@@ -50,7 +50,8 @@ time. They want the owner's eye as much as the rest.
 
 ## How to apply
 
-The patch applies on the base commit named in `cirisconstitution/BASE`. It is
+The patch applies on the base commit named in `cirisconstitution/BASE`
+(v1.0-rc25, since 2027-01-01). It is
 independent of the link-stream seal drafts (branch `drafts/link-stream-seal`):
 neither needs the other.
 
@@ -66,7 +67,7 @@ new row of the review file and regenerate the manifest:
 ## Checks run on the base commit with the patch
 
 - `python3 -I tools/check_text_lints.py`: passes, every count as on the base.
-- `python3 -I tools/build_refusal_tokens.py --check`: passes, 410 rows.
+- `python3 -I tools/build_refusal_tokens.py --check`: passes, 411 rows, one more than the base.
 - `check_links`, `check_stale_refs`, `check_claims`, `claims_audit`,
   `check_rule_entries`, `family_text_coverage --check`,
   `recut_sections --evidence-rows --check`: pass.
