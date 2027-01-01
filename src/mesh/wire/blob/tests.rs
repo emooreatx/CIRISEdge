@@ -1912,12 +1912,15 @@ async fn a_file_of_16384_bytes_is_never_pulled_as_a_blob() {
     assert_eq!(st.offer_asks(), 0);
 }
 
+/// What a test's store answers for a plan.
+type PlanOf = fn() -> Result<PlanStep, PortError>;
+
 /// A's store, whose `blob_plan` answers what the test says while every other
 /// blob verb is the in-memory store's: a store that could not read a file's
 /// plan, or holds none for it, and whose placement question still says yes.
 struct PlanSays {
     inner: Arc<MemStore>,
-    plan: fn() -> Result<PlanStep, PortError>,
+    plan: PlanOf,
 }
 
 #[async_trait::async_trait]
@@ -1983,9 +1986,8 @@ async fn a_blob_is_not_served_on_the_placement_answer_alone() {
                 id,
                 shaped: false,
             };
-            let may = match run_job(store, job, &count, &host).await {
-                BlobIn::ServeAnswer { may, .. } => may,
-                _ => panic!("not a serve answer"),
+            let BlobIn::ServeAnswer { may, .. } = run_job(store, job, &count, &host).await else {
+                panic!("not a serve answer")
             };
             let seen = seen.lock().unwrap().clone();
             (may, seen)
@@ -1997,7 +1999,7 @@ async fn a_blob_is_not_served_on_the_placement_answer_alone() {
     assert!(matches!(may, MayServe::Yes { .. }), "{may:?}");
     assert_eq!(mem.offer_asks(), 1, "the gate was asked");
 
-    let cases: [(&str, fn() -> Result<PlanStep, PortError>, &str); 3] = [
+    let cases: [(&str, PlanOf, &str); 3] = [
         (
             "the store could not read the plan",
             || Err(PortError::Unavailable("down".to_owned())),
