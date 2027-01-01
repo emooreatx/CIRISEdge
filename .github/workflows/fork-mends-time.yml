@@ -1,0 +1,55 @@
+name: fork mends time
+
+# Throwaway, on its own branch only: do the five mends make a file slower on
+# Windows? v47.11.1 (c1b8647c, "before") and fix/five-mends-47.11.1 (833c22df,
+# "after") by turns on one machine: the six chunked live file tests, one at a
+# time. Nothing is changed in either.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-mends-time.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  time:
+    name: mends time
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: build the two
+        run: |
+          set -o pipefail
+          mkdir -p ../bins
+          build() {
+            git checkout -q --force "$2"
+            cargo test --config 'profile.dev.package.ciris-edge.opt-level=1' --locked --lib --no-run --message-format=json --features "transport-reticulum mesh-harness test-anchor" \
+              | jq -r 'select(.executable != null) | .executable' | tr -d '\r' | tail -1 > ../bins/path.txt
+            test -s ../bins/path.txt
+            cp "$(cat ../bins/path.txt)" "../bins/$1.exe"
+          }
+          build before c1b86478c7d9f4e49a69ce638588b6441ded0c8c
+          build after 833c22df5375745b0555eaeb71555598de65d075
+      - name: rounds
+        run: |
+          r=0
+          for leg in before after after before before after after before; do
+            r=$((r + 1))
+            echo "BEGIN $leg round $r"
+            "../bins/$leg.exe" live_receipt_tests::a_chunked_file --test-threads 1 --nocapture || true
+            echo "END $leg round $r"
+          done
