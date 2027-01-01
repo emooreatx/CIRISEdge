@@ -37,7 +37,7 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: 7184260c5789c05f1c937e94fcf8d4f637381778
+          ref: 864879bb8a862752a3688784484d5d0f51ca1352
       - name: install libsqlite3-dev (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
