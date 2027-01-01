@@ -1,0 +1,91 @@
+name: fork which store
+
+# Throwaway, on its own branch only: try/persist-ceg-3 (1fae98e4). "which": is a
+# voice's roster head with two rows Persist 63.11.0's or its new store's? The
+# same commit with SQLite and with the new store; the test prints the rows it
+# knows, in the runner's own copy only. "links": the link tests and those of an
+# agent in two places on the new store, source unchanged.
+on:
+  push:
+    branches: [ci/live-receipt-timing]
+    paths: [".github/workflows/fork-which-store.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "10"
+  F: transport-reticulum mesh-harness test-anchor
+  OPT: profile.dev.package.ciris-edge.opt-level=1
+
+jobs:
+  which:
+    name: which (${{ matrix.store }})
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [SQLite, new store]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1fae98e4d5ce115f65e1767702ba957b1283e73b
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the change for the measurement
+        run: |
+          python3 - <<'PY'
+          path = "src/store_port/persist/live_voice.rs"
+          s = open(path, encoding="utf-8").read()
+          start = s.index("async fn voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roster_assents() {")
+          end = s.index("\n}\n", start)
+          body = s[start:end]
+          old = "        assert_eq!(roster_of(n, &s.gid, &s.va, &rl.pen.iss).await, vec![add_l]);\n"
+          assert body.count(old) == 1
+          new = (
+              '        println!("KNOWN add_rk {add_rk:?} add_l {add_l:?} vote {:?} record_l {:?}", row(&vote), row(&sts[0]));\n'
+              '        for (who, iss) in [("VA", &s.va), ("RK", &s.rk.pen.iss), ("RL", &rl.pen.iss)] {\n'
+              '            println!("ROSTER at {} of key {who}: {:?}", n.key, roster_of(n, &s.gid, &s.va, iss).await);\n'
+              '        }\n'
+          )
+          # printed for every node before the first assertion can stop the test
+          loop = "    for n in nodes {\n"
+          at = body.rindex(loop)
+          body = body[:at] + loop + new + "    }\n" + body[at:]
+          s = s[:start] + body + s[end:]
+          open(path, "w", encoding="utf-8").write(s)
+          PY
+          git diff
+      - name: SQLite in place of the new store
+        if: matrix.store == 'SQLite'
+        run: |
+          sed -i 's/, "ceg-under-test"\]/]/' Cargo.toml
+          git diff Cargo.toml
+          ! grep -n '"ceg-under-test"' Cargo.toml
+      - name: three times
+        run: |
+          for i in 1 2 3; do
+            cargo test --config "$OPT" --locked --lib --features "$F" -- --nocapture voice_key_a_third_key_added_on_the_rosters_tip_is_seated_once_the_roster_assents || true
+          done
+  links:
+    name: links and agent, new store
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1fae98e4d5ce115f65e1767702ba957b1283e73b
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: the link tests and those of an agent
+        run: >-
+          cargo test --config "$OPT" --locked --lib --features "$F" -- --show-output --test-threads 1
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells
+          'live_agent::'
