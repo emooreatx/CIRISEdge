@@ -159,14 +159,19 @@ From Persist's own pages of 2026-12-31 and 2027-01-01. Where they and this page 
 - **Not decided there:** the version, the order of tags, and the day on which SQLite stops being what a host gets. Its page
   says that SQLite stays until the owner decides otherwise, so the decision above has to reach it.
 
-**Edge on the new store** (`try/persist-ceg-3`, on step 2 at 30336277), at the fork's CI on 2027-01-01:
+**Edge on the new store is green** (`try/persist-ceg-3` at 72ef1267, on step 2 at 30336277), at the fork's CI on 2027-01-01:
 
-- Linux and Windows: the suite with rooms passed but for two tests, and the twelve slow file tests passed, macOS too. Neither of
-  the two was the store's: one helper asked for SQLite by name, and one expectation is changed by 63.11.0 itself (below).
-  Both are mended in 72ef1267 and pass.
-- A file arrives about as fast as on SQLite: the slow file tests took 480 s on Windows (496 s on SQLite) and 498 s on Linux
-  (427 to 503 s on SQLite). The two were not run on one machine by turns.
-- One whole run of 72ef1267 had been asked for when this was written.
+| | Suite with rooms | Link tests | Slow file tests | The suite's time, and on SQLite |
+|---|---|---|---|---|
+| Linux | 2,811 passed | 5 of 5 | 12 of 12 | 720 s, 783 s |
+| Windows | 2,810 passed | 5 of 5 | 12 of 12 | 965 s, 751 s (683 to 956 s in the days before) |
+| macOS | 2,811 passed | 5 of 5 | 12 of 12 | 929 s, 910 s |
+
+- Two tests were red at first, and neither for the store: one helper asked for SQLite by name, and one expectation is changed by
+  63.11.0 itself (below). On Linux and Windows the slow file tests ran on the commit before these two mends.
+- A file arrives about as fast as on SQLite. The two were not run on one machine by turns.
+- Not run there: the suite without rooms, and lint. The store was opened by Persist's feature for tests (`ceg-under-test`);
+  a host that chooses it by a `ceg://` address was not tested, nor was a store that was moved.
 
 **What moving the pin to Persist v63.11.0 takes**, on either store: nothing in Edge's own code, and nine places in the tests. They are
 on the same branch, in `src/store_port/persist/live_*.rs`: `accept_invitation` takes `own_records`, `ResignRefs::PublicRoom` has
@@ -274,7 +279,7 @@ Edge 48 is not released before all of these hold:
 
 - [ ] no patched and no untagged dependency;
 - [ ] the whole suite passes on Linux, Windows and macOS, the slow file tests included;
-- [ ] the same on Persist's new store (`try/persist-ceg-3` is the trial);
+- [ ] the same on Persist's new store, by its tag (the trial `try/persist-ceg-3` is green);
 - [ ] a file in chunks arrives no slower than on 47.11;
 - [ ] a 47.x node and a 48 node exchange rows, files and a call;
 - [ ] a 63.x store that Persist's mover has moved passes Edge's suite;
