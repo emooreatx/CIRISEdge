@@ -188,8 +188,8 @@ came in a row of its own.
 | Windows | 2,810 passed | 2,449 passed | 5 of 5 | 12 of 12 |
 | macOS | 2,811 passed | 2,450 passed | 5 of 5 | 12 of 12 |
 
-Nothing failed. Lint is green: formatting, clippy, the documentation, the token list and `deny`. Android and iOS are built
-by `ci.yml` when `main` moves.
+Nothing failed. Lint is green: formatting, clippy, the documentation, the token list and `deny`. `ci.yml` is green on
+it as well, with the Android build and the iOS builds for a device and the simulator.
 
 Commits before it, for whoever compares:
 
