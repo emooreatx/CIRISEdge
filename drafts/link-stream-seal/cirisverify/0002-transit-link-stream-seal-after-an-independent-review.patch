@@ -1,4 +1,4 @@
-From 68f4714b94929ea143102907dfbf790bf17a98c5 Mon Sep 17 00:00:00 2001
+From 9d64972f20f3c2f13d35fb0e925ba1e561c474c2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 06:38:00 +0000
 Subject: [PATCH 2/4] transit: link-stream seal, after an independent review

@@ -1,4 +1,4 @@
-From fdea26494730df001d056dba1acd41ece0366482 Mon Sep 17 00:00:00 2001
+From 475c99cece62e1de52bf06439fbb2ff9f43a7555 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 08:19:42 +0000
 Subject: [PATCH 3/4] transit: link-stream seal draft, wording after the first

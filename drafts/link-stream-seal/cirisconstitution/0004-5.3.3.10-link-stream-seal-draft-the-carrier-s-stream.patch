@@ -1,7 +1,7 @@
-From 3d1e80eb9c37a077d37afa7fe8856af6825883a9 Mon Sep 17 00:00:00 2001
+From 81e43554dec26c94f1aeeca3c738efec730acff9 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 30 Dec 2026 01:37:19 +0000
-Subject: [PATCH 4/4] 5.3.3.10: link-stream seal draft, the carrier's stream
+Subject: [PATCH 4/5] 5.3.3.10: link-stream seal draft, the carrier's stream
  number and the bulk key
 
 A link stream's key takes the carrier's number for it, in place of a count
@@ -30,10 +30,10 @@ Claude-Session: https://claude.ai/code/session_01RmimP6TfxrCYv61HwzKEDF
  1 file changed, 21 insertions(+), 10 deletions(-)
 
 diff --git a/constitution/part_5_transport_substrate.md b/constitution/part_5_transport_substrate.md
-index b0fc488..35173aa 100644
+index a9796314..1ab50756 100644
 --- a/constitution/part_5_transport_substrate.md
 +++ b/constitution/part_5_transport_substrate.md
-@@ -753,7 +753,7 @@ aad   = 0x02 ‖ lane u8 ‖ phase u8 ‖ link_id[16]
+@@ -757,7 +757,7 @@ aad   = 0x02 ‖ lane u8 ‖ phase u8 ‖ link_id[16]
  
  The known answers of this seal are the verifier's, published at its tag ([CC 2.6.5](part_2_the_grammar.md#2.6.5)): 25 scripted receiver sequences.
  
@@ -42,7 +42,7 @@ index b0fc488..35173aa 100644
  
  ```
  k_s    = HKDF-SHA256(ikm = k_dir(phase), salt = link_id[16],
-@@ -763,31 +763,42 @@ record = head u32_be ‖ AES-256-GCM(k_s, nonce(last, n), aad, unit) ‖ tag[16]
+@@ -767,31 +767,42 @@ record = head u32_be ‖ AES-256-GCM(k_s, nonce(last, n), aad, unit) ‖ tag[16]
  head   = last << 31 | len              len = the unit's length + 16
  nonce  = 0x06 ‖ 0x0000 ‖ last u8 ‖ n u64_be
  aad    = 0x01 ‖ 0x06 ‖ phase u8 ‖ link_id[16] ‖ number u64_be
@@ -89,8 +89,8 @@ index b0fc488..35173aa 100644
  1. Transit-key is a **hop-by-hop transport wrap around content already sealed under the E2E epoch DEK** (two independent crypto layers). It MUST NOT replace the cascade — a relay never sees plaintext. *Relay* in E1 means a transport node forwarding Link frames. A **member relay**, a member forwarding a call's chunks over the member relay tree ([CC 6.1.6](part_6_the_coherence_mathematics.md#6.1.6)), is a different object with its own name. Transit-key is for path-confidentiality; epoch-DEK is for end-to-end content confidentiality.
  2. **PQC in transit — the layered posture (normative).** The RNS link layer is classical (ephemeral X25519, Ed25519, AES-256-CBC + HMAC) and is **not relied on for post-quantum confidentiality**: the RNS link request is a fixed X25519‖Ed25519 layout, and a link-level ML-KEM would break interoperability with Python RNS.
  3. The guarantee is carried above it, in three layers, all of them required: every content key that is wrapped is wrapped X25519 + ML-KEM-768 (the at-rest cascade, `wrap_algorithm: v2`, [CC 5.1](#5.1)); every federation record carries the composite signature ([CC 2.6.1.7](part_2_the_grammar.md#2.6.1.7)); and **every byte an edge sends over an RNS link, apart from the handshake and the one route exchange of item 9, MUST be under a hybrid transit seal** keyed by an X25519 + ML-KEM-768 exchange bound to that link's `link_id` and to a transit pair **authenticated to the identity the initiator means to reach** (that identity's own hybrid-signed binding, a Rooted binding, or a pairing pin — never a bare or unsigned announce). An unrecorded live call's key is wrapped for no one and is derived inside its MLS group under the hybrid suite ([CC 5.1](#5.1)).
--4. That seal is the [CC 3.3.6.2](part_3_the_namespace.md) transit KEX, run once per link as its first frame and covering every frame that follows (replication, membership, pairing and the device-join request, chat row headers, the A/V outer seal alike), not only the A/V hop. A link stream is covered as a frame is, by the link-stream seal above, keyed from the same exchange. On the pairing plane the initiator has no owner yet; the seal still binds its self-signed node key, never an anonymous one ([CC 3.2](part_3_the_namespace.md), adding a device, (e)). The transit-key wrap E1 names is that seal.
-+4. That seal is the [CC 3.3.6.2](part_3_the_namespace.md) transit KEX, run once per link as its first frame and covering every frame that follows (replication, membership, pairing and the device-join request, chat row headers, the A/V outer seal alike), not only the A/V hop. A link stream is covered as a frame is, by the link-stream seal above, and the carrier's own packets for it by the bulk key; both are keyed from the same exchange. On the pairing plane the initiator has no owner yet; the seal still binds its self-signed node key, never an anonymous one ([CC 3.2](part_3_the_namespace.md), adding a device, (e)). The transit-key wrap E1 names is that seal.
+-4. That seal is the [CC 3.3.6.2](part_3_the_namespace.md) transit KEX, run once per link as its first frame and covering every frame that follows (replication, membership, pairing and the device-join request, chat row headers, the A/V outer seal alike), not only the A/V hop. A link stream is covered as a frame is, by the link-stream seal above, keyed from the same exchange. Where the route fetch of step 5 runs, the KEX is the frame after it. On the pairing plane the initiator has no owner yet; the seal still binds its self-signed node key, never an anonymous one ([CC 3.2](part_3_the_namespace.md), adding a device, (e)). The transit-key wrap E1 names is that seal.
++4. That seal is the [CC 3.3.6.2](part_3_the_namespace.md) transit KEX, run once per link as its first frame and covering every frame that follows (replication, membership, pairing and the device-join request, chat row headers, the A/V outer seal alike), not only the A/V hop. A link stream is covered as a frame is, by the link-stream seal above, and the carrier's own packets for it by the bulk key; both are keyed from the same exchange. Where the route fetch of step 5 runs, the KEX is the frame after it. On the pairing plane the initiator has no owner yet; the seal still binds its self-signed node key, never an anonymous one ([CC 3.2](part_3_the_namespace.md), adding a device, (e)). The transit-key wrap E1 names is that seal.
  5. **The pre-seal route fetch.** A dialler that holds no pair for the node it means to reach — two strangers on a bare mesh, each holding only the other's announce, which cannot carry a post-quantum pair — opens the link and sends, as its first frame, a **route request** naming the dialled key and saying whether it holds that key's record; the responder answers with its own hybrid-signed `transport_destination` row (and its own key record, when the dialler says it holds none) and nothing else, and only for its own key, from its own live row carrying a pair.
  6. A stranger cannot check a row's hybrid signature without the signer's public record, which an announce does not carry; the key record is the same self-signed public row any holder serves to whoever asks for it, so sending it discloses nothing more. A record so received authenticates nothing by itself: an adversary who could forge the classical signature at connection time would mint a record carrying the real Ed25519 key and its own ML-DSA-65 key and sign both. The dialler therefore binds the received record to what it held before dialling: the node's thumbprint in the code that named it ([CC 2.6.8](part_2_the_grammar.md#2.6.8)), a record it already holds from the key plane, or a Rooted binding ([CC 5.3.4](#5.3.4)); a dialler holding none of these fails closed. The exchange itself is post-quantum against a passive adversary whatever the dialler held; the binding of the responder's identity is only as strong as that anchor.
  7. The dialler checks that the signer and subject of each row equal the dialled key before it stores anything, admits the key record through the key door (proof of possession and the [CC 2.6.8](part_2_the_grammar.md#2.6.8) thumbprint), admits the route row through authenticated admission, verifies it under the rule above (thumbprint, in-row separation, signature), and only then runs the handshake; a row signed by or about another key is refused and never stored.
